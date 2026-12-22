@@ -29,6 +29,8 @@ struct VeloxPlan {
   core::PlanNodePtr plan;
   std::unordered_map<core::PlanNodeId, std::vector<std::string>> dataFiles;
   dwio::common::FileFormat dataFileFormat{dwio::common::FileFormat::PARQUET};
+  /// Optional display name (e.g. 'SSB Q4.1'); set by query builders that label their plans.
+  std::string planName;
 };
 
 /// Generic loader for Velox plan JSON files (e.g. dumped from a Presto

@@ -20,6 +20,10 @@
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/CudfOperator.h"
 #include "velox/experimental/cudf/exec/GpuCapabilities.h"
+#include "velox/experimental/cudf/exec/CudfBatchConcat.h"
+#include "velox/experimental/cudf/exec/RowHashJoin.h"
+#include "velox/experimental/cudf/exec/CudfOrderBy.h"
+#include "velox/experimental/cudf/exec/CudfTopN.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/OperatorAdapters.h"
 #include "velox/experimental/cudf/exec/PrestoAggregateFunctions.h"
@@ -34,8 +38,12 @@
 
 #include "folly/Conv.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/exec/Driver.h"
+#include "velox/exec/HashProbe.h"
+#include "velox/exec/Operator.h"
 #include "velox/exec/TableScan.h"
 #include "velox/exec/Task.h"
+#include "velox/exec/Values.h"
 
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -124,9 +132,12 @@ bool CompileState::compile(bool allowCpuFallback) {
   auto getOperatorProperties =
       [&registry, this, ctx](const exec::Operator* op) {
         OperatorProperties props;
-        auto adapter = registry.findAdapter(op);
+        // Upstream's resolver (consumer node for operators without a plan id)
+        // feeds our design-aware adapter choice (row-native vs cuDF).
+        auto planNode = resolveOperatorPlanNode(op);
+        auto adapter = registry.findRunnableAdapter(op, planNode, ctx);
         props.adapter = adapter;
-        props.planNode = resolveOperatorPlanNode(op);
+        props.planNode = planNode;
         if (adapter && props.planNode) {
           static_cast<OperatorAdapter::Properties&>(props) =
               adapter->properties(op, props.planNode, ctx);
@@ -136,6 +147,17 @@ bool CompileState::compile(bool allowCpuFallback) {
         if (isAnyOf<CudfOperator>(op)) {
           // CudfOperator is always fully GPU compatible
           // (runs on GPU, accepts GPU input, produces GPU output).
+          props.canRunOnGPU = true;
+          props.acceptsGpuInput = true;
+          props.producesGpuOutput = true;
+        }
+        if (isAnyOf<CudfBatchConcat>(op)) {
+          // Inserted outside the adapter loop, so it IS re-examined here and
+          // no adapter matches it. CudfOperatorBase does NOT inherit
+          // CudfOperator, so the isAnyOf<CudfOperator> test above does not
+          // catch it; without this it is judged a CPU operator and a
+          // CudfToVelox is inserted in front, tripping its "expects CudfVector
+          // input" check. It consumes and produces GPU batches.
           props.canRunOnGPU = true;
           props.acceptsGpuInput = true;
           props.producesGpuOutput = true;
@@ -268,7 +290,13 @@ bool CompileState::compile(bool allowCpuFallback) {
       }
     } else {
       // special case for CudfOperator
-      if (isAnyOf<CudfOperator>(oper)) {
+      //
+      // CudfBatchConcat has no adapter and does not inherit CudfOperator;
+      // omitting it makes the concat a "pure CPU" operator, which aborts the
+      // task outright when allowCpuFallback=false. See the matching isAnyOf<>
+      // in the properties lambda above -- these two lists have to agree.
+      if (isAnyOf<CudfOperator>(oper) ||
+          isAnyOf<CudfBatchConcat>(oper)) {
         isPureCpuOperator = false;
       } else {
         // CPU operator without adapter
@@ -481,6 +509,13 @@ void registerCudf() {
     output_mr_ = mr_;
   }
 
+  // Row mode: the row translator claims inner/no-filter joins; the cudf
+  // translator (registered after it) takes every other join type so they
+  // run on the GPU instead of the CPU (see findRunnableAdapter).
+  if (CudfConfig::getInstance().benchmarkRowWiseGather) {
+    exec::Operator::registerOperator(
+        std::make_unique<RowHashJoinBridgeTranslator>());
+  }
   exec::Operator::registerOperator(
       std::make_unique<CudfHashJoinBridgeTranslator>());
   exec::Operator::registerOperator(

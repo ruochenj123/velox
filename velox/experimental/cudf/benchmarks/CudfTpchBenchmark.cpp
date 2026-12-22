@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/benchmarks/CudfTpchBenchmark.h"
+#include "velox/experimental/cudf/benchmarks/GpuSynthQueryBuilder.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveTableHandle.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
@@ -28,6 +29,10 @@
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 
 #include <experimental/cudf/connectors/hive/CudfHiveConnector.h>
+
+#include <gflags/gflags.h>
+
+#include <iostream>
 
 DECLARE_int64(max_coalesced_bytes);
 DECLARE_string(max_coalesced_distance_bytes);
@@ -59,11 +64,173 @@ DEFINE_uint64(
     1UL << 30,
     "Maximum buffered bytes per local exchange before applying backpressure.");
 
-DEFINE_bool(velox_cudf_table_scan, true, "Enable cuDF table scan");
+// Hybrid-layout fork: scans stay on the CPU by default (the CPU does
+// data-reductive work; only key-centric operators run on the GPU).
+DEFINE_bool(velox_cudf_table_scan, false, "Enable cuDF table scan");
 DEFINE_bool(
     cudf_hive_use_buffered_input,
     true,
     "Use BufferedInputDataSource instead of KvikIO for cuDF Hive reads");
+
+// ---- Hybrid-layout / whole-query-deferral arms (see DESIGN-whole-query-
+// deferral.md). Mirrors VeloxCudfJoinBench's flag -> CudfConfig mapping so
+// query-level runs and the single-join bench share one vocabulary. ----
+DEFINE_string(
+    design,
+    "",
+    "2026-09-29: evaluated configuration preset -- v (Velox-cuDF), vr (row-native "
+    "crossing + HashJoin/Sort; CPU exits extract Velox columns on the host), vrd "
+    "(vr + payload deferral). Sets only flags left at their defaults.");
+DEFINE_bool(gpu, true,
+    "Register the cuDF operator replacements. false = pure CPU Velox in the "
+    "SAME binary (same scan path), the apples-to-apples baseline.");
+DEFINE_bool(row_wise, false,
+    "Row-wise GPU joins (RowHashJoinBuild/Probe over fixed-stride row "
+    "stores) instead of the columnar cudf::hash_join operators.");
+DEFINE_bool(cpu_col_to_row, false,
+    "With --row_wise: CPU-side pinned pack into row stores (no GPU "
+    "transpose).");
+DEFINE_bool(boundary_hybrid, false,
+    "Boundary-hybrid: only join keys cross the boundary; payloads stay "
+    "host-resident and are gathered for survivors. Implies --row_wise "
+    "--cpu_col_to_row.");
+DEFINE_bool(row_sort, false,
+            "Row-wise GPU sort: OrderBy nodes run as RowOrderBy.");
+DEFINE_bool(row_table, false,
+    "Row-native chained matcher (RowNativeHashTable) instead of "
+    "cudf::hash_join inside the row-wise join operators.");
+DEFINE_bool(
+    row_output_native,
+    false,
+    "Row-path CPU exit emits HostRowVector (native GPU row layout, D2H only) "
+    "instead of transposing to Velox columns; extracted only when printed.");
+DEFINE_bool(deferral_adaptive, false,
+    "With --boundary_hybrid: eager until a prior repeat observed match "
+    "rate <= --deferral_threshold at the adjacent join (DeferralStats).");
+DEFINE_double(deferral_threshold, 0.5, "Adaptive deferral match-rate bound.");
+DEFINE_double(
+    sort_scattered_ratio,
+    0.0,
+    "Deferred sort after a join: gather survivors' payload from the retained "
+    "batches (no full merge) when sort rows <= ratio * retained rows; 0 = off.");
+DEFINE_bool(
+    sort_compact_survivors,
+    false,
+    "Deferred sort after a join: compact the survivors' payload batch by batch "
+    "as the sort's input arrives (no merge of all retained rows).");
+DEFINE_int32(
+    sort_compact_threads,
+    8,
+    "Worker threads of --sort_compact_survivors.");
+DEFINE_int32(
+    pack_block_mb,
+    16,
+    "Row pack: stage H2D through a pinned block of this many MiB (0 = one "
+    "pinned buffer per GPU batch). The device batch is unchanged.");
+DEFINE_int32(
+    defer_min_payload_bytes,
+    8,
+    "Selective hybrid execution: defer only when the host-retained "
+    "columns are WIDER than this many bytes per row (0 = always defer). "
+    "Default 8 = the rowRef width: a payload must be wider than the rowRef "
+    "that replaces it (2026-10-02; was 'at least', 2026-09-17: was 48).");
+DEFINE_int32(
+    sort_gather_threads,
+    16,
+    "Deferred row sort: threads for the per-chunk host gather of deferred "
+    "payload columns (0/1 = operator thread only).");
+DEFINE_bool(
+    boundary_build_defer,
+    true,
+    "Boundary-hybrid: defer the BUILD side payload too (keys + rowRef cross; "
+    "payload retained on the host, gathered for survivors).");
+DEFINE_bool(
+    build_feed_rows,
+    true,
+    "Boundary-hybrid: a join feeding another join's BUILD side emits rows; "
+    "deferred payload is uploaded and written into the rows' slots (false = "
+    "columnar hand-over, re-converted by the build).");
+DEFINE_bool(
+    deferred_pinned_upload,
+    true,
+    "Deferred payload materialized for a GPU consumer: host gather straight "
+    "into pinned staging + async H2D (false = Velox vectors -> Arrow -> "
+    "pageable copies).");
+DEFINE_int32(
+    build_coalesce_threads,
+    1,
+    "Coalesce threads per build driver (per-driver build stores); -1 = "
+    "--coalesce_threads.");
+DEFINE_int32(
+    coalesce_threads,
+    16,
+    "Deferral stores (sort, per-driver build): worker threads for the "
+    "column-parallel coalesce (1 = sequential).");
+DEFINE_int32(
+    row_host_extract_threads,
+    1,
+    "Host extraction at a join's CPU exit: threads per join driver.");
+DEFINE_int32(
+    pack_tile_rows,
+    0,
+    "Row pack: rows per cache tile (0 = whole input batch). Keep tile x "
+    "rowWidth within L2 so column-at-a-time scatter stays cache-resident.");
+DEFINE_bool(row_table_pack_keys, true,
+    "With --row_table: composite-key range packing when the ranges fit.");
+DEFINE_bool(keep_project_on_cpu, true,
+    "Keep FilterProject nodes on the CPU (elementwise projections such as "
+    "revenue = price*(1-discount) are computed before the boundary).");
+DEFINE_int32(concat_agg_rows, 0,
+    "With --concat_agg and/or --concat_join: explicit concat target rows "
+    "(0 = use cudf_gpu_batch_size_rows). Both concats share one target "
+    "(CudfConfig::batchSizeMinThreshold).");
+DEFINE_bool(concat_agg, false,
+    "Insert CudfBatchConcat before every CudfHashAggregation (upstream "
+    "concatOptimizationEnabled): re-batch small inputs to the GPU agg.");
+DEFINE_bool(concat_join, false,
+    "Columnar arm: insert CudfBatchConcat before each probe (GPU re-batch "
+    "to --concat_agg_rows if set, else cudf_gpu_batch_size_rows).");
+DEFINE_bool(log_gather_time, false,
+    "Emit matcher/gather/boundary phase timings as operator stats.");
+DEFINE_bool(phase_timers, false,
+    "Single-join breakdown (2026-12-13): host wall timers for hash-table "
+    "build / match / gather in CudfHashJoin and RowHashJoin, each phase "
+    "closed by a stream sync.");
+DEFINE_bool(cudf_probe_own_stream, false,
+    "Columnar arm (diagnostic): probe on each driver's own stream instead of "
+    "the shared build stream.");
+DEFINE_bool(row_probe_build_stream, false,
+    "Row arm (control): run RowHashProbe on the shared build stream with "
+    "upstream's cross-stream events.");
+DEFINE_bool(cudf_no_gather_event, false,
+    "Columnar arm (diagnostic): the build stream does not wait for each "
+    "driver's gather.");
+DEFINE_bool(gpu_transpose, false,
+    "Row arm (conversion site): pack the CPU batch column-major into pinned "
+    "staging and transpose to rows on the GPU instead of packing rows on the "
+    "CPU (fixed-width crossings only).");
+DEFINE_bool(col_pack_full, false,
+    "Column-major pinned pack also handles strings, dictionary children and "
+    "all-valid null buffers (strongest-columnar ingest).");
+DEFINE_bool(cudf_pinned_exit, false,
+    "CudfToVelox: per-column D2H into pinned staging + direct Velox fill "
+    "instead of to_arrow_host (strongest-columnar exit).");
+DEFINE_bool(pack_nt, false,
+    "Row-major pinned pack: build 64-row tiles in a cache-resident buffer and "
+    "stream them to the pinned slot with non-temporal stores.");
+DEFINE_bool(row_exit_columnar, false,
+    "Row join at a CPU exit: transpose rows -> cuDF columns on the GPU and "
+    "exit through CudfToVelox (columnar crossing at both ends).");
+DEFINE_bool(cudf_distinct_join, false,
+    "Columnar arm: probe with cudf::distinct_hash_join (FK->PK only; unique "
+    "build keys, inner join without filter) instead of cudf::hash_join.");
+DEFINE_int32(batch_size, 0,
+    "Engine output batch rows (preferred/max); 0 = Velox default (1024).");
+DEFINE_string(pinned_pack_sync, "auto",
+    "velox.cudf.pinned_pack_sync for the row-wise pack (auto|sync|async).");
+DEFINE_bool(streaming_groupby, true,
+    "Upstream cudf.streaming_groupby_enabled for FINAL grouped aggregations (persistent\n"
+    "    libcudf hash table across batches). On for every design (2026-10-08 rebase).");
 
 DEFINE_bool(
     cudf_hive_preload_column_chunks,
@@ -80,6 +247,12 @@ DEFINE_string(
     "",
     "Path to a properties file for CudfConfig. Each line should be key=value "
     "(e.g. cudf.memory_resource=async). See CudfConfig for available keys.");
+
+std::shared_ptr<facebook::velox::exec::test::TpchQueryBuilder>
+CudfTpchBenchmark::makeQueryBuilder() const {
+  return std::make_shared<facebook::velox::cudf_velox::GpuSynthQueryBuilder>(
+      toFileFormat(FLAGS_data_format));
+}
 
 void CudfTpchBenchmark::initialize() {
   if (!FLAGS_cudf_properties.empty()) {
@@ -125,14 +298,158 @@ void CudfTpchBenchmark::initialize() {
         cudfHiveConnector->connectorId(), cudfHiveConnector);
   }
 
-  cudf_velox::registerCudf();
-  cudf_velox::registerPrestoFunctions(
-      cudf_velox::CudfConfig::getInstance().functionNamePrefix);
+  // Upstream removed --cudf_memory_resource/--cudf_memory_percent/
+  // --cudf_debug_enabled; their defaults (async, 50, false) are the
+  // CudfConfig defaults, as in the paper runs.
+
+  // ---- Designs (2026-09-29): one flag per evaluated configuration ----
+  if (!FLAGS_design.empty()) {
+    auto preset = [](const char* name, const char* value) {
+      gflags::CommandLineFlagInfo info;
+      VELOX_CHECK(
+          gflags::GetCommandLineFlagInfo(name, &info), "unknown flag {}", name);
+      if (info.is_default) { // an explicit flag still overrides the preset
+        gflags::SetCommandLineOption(name, value);
+      }
+    };
+    VELOX_CHECK(
+        FLAGS_design == "v" || FLAGS_design == "vr" || FLAGS_design == "vrd",
+        "--design must be v, vr or vrd, got '{}'",
+        FLAGS_design);
+    preset("gpu", "true");
+    if (FLAGS_design != "v") {
+      preset("row_wise", "true");
+      preset("cpu_col_to_row", "true");
+      preset("row_table", "true");
+      preset("row_sort", "true");
+    }
+    if (FLAGS_design == "vrd") {
+      preset("boundary_hybrid", "true");
+      preset("deferral_adaptive", "true");
+    }
+  }
+
+  // ---- Hybrid-layout arms ----
+  auto& cfg = cudf_velox::CudfConfig::getInstance();
+  if (FLAGS_boundary_hybrid) {
+    FLAGS_row_wise = true;
+    FLAGS_cpu_col_to_row = true;
+  }
+  cfg.benchmarkRowWiseGather = FLAGS_row_wise;
+  cfg.benchmarkCpuColToRow = FLAGS_cpu_col_to_row;
+  cfg.benchmarkBoundaryHybrid = FLAGS_boundary_hybrid;
+  cfg.benchmarkRowTable = FLAGS_row_table;
+  cfg.benchmarkRowSort = FLAGS_row_sort;
+  cfg.benchmarkRowTablePackKeys = FLAGS_row_table_pack_keys;
+  cfg.benchmarkKeepProjectOnCpu = FLAGS_keep_project_on_cpu;
+  cfg.benchmarkDeferralAdaptive = FLAGS_deferral_adaptive;
+  cfg.benchmarkRowOutputNative = FLAGS_row_output_native;
+  cfg.benchmarkDeferralThreshold = FLAGS_deferral_threshold;
+  cfg.benchmarkPackTileRows = FLAGS_pack_tile_rows;
+  cfg.benchmarkDeferMinPayloadBytes = FLAGS_defer_min_payload_bytes;
+  cfg.benchmarkPackBlockBytes =
+      static_cast<int64_t>(FLAGS_pack_block_mb) * 1024 * 1024;
+  cfg.benchmarkSortGatherThreads = FLAGS_sort_gather_threads;
+  cfg.benchmarkSortScatteredRatio = FLAGS_sort_scattered_ratio;
+  cfg.benchmarkSortCompactSurvivors = FLAGS_sort_compact_survivors;
+  cfg.benchmarkSortCompactThreads = FLAGS_sort_compact_threads;
+  cfg.benchmarkRowHostExtractThreads = FLAGS_row_host_extract_threads;
+  cfg.benchmarkCoalesceThreads = FLAGS_coalesce_threads;
+  cfg.benchmarkBuildCoalesceThreads = FLAGS_build_coalesce_threads;
+  cfg.benchmarkBoundaryBuildDefer = FLAGS_boundary_build_defer;
+  cfg.benchmarkBuildFeedRows = FLAGS_build_feed_rows;
+  cfg.benchmarkDeferredPinnedUpload = FLAGS_deferred_pinned_upload;
+  // Every run records its effective settings (the gate checks this line).
+  std::cout << "EFFECTIVE_CONFIG design=" << (FLAGS_design.empty() ? "-" : FLAGS_design)
+            << " gpu=" << FLAGS_gpu << " row_wise=" << cfg.benchmarkRowWiseGather
+            << " cpu_col_to_row=" << cfg.benchmarkCpuColToRow
+            << " row_table=" << cfg.benchmarkRowTable
+            << " row_sort=" << cfg.benchmarkRowSort
+            << " boundary_hybrid=" << cfg.benchmarkBoundaryHybrid
+            << " deferral_adaptive=" << cfg.benchmarkDeferralAdaptive
+            << " boundary_build_defer=" << cfg.benchmarkBoundaryBuildDefer
+            << " build_feed_rows=" << cfg.benchmarkBuildFeedRows
+            << " deferred_pinned_upload=" << cfg.benchmarkDeferredPinnedUpload
+            << " row_output_native=" << cfg.benchmarkRowOutputNative
+            << " coalesce_threads=" << cfg.benchmarkCoalesceThreads
+            << " build_coalesce_threads=" << cfg.benchmarkBuildCoalesceThreads
+            << " sort_gather_threads=" << cfg.benchmarkSortGatherThreads
+            << " sort_scattered_ratio=" << cfg.benchmarkSortScatteredRatio
+            << " sort_compact_survivors=" << cfg.benchmarkSortCompactSurvivors
+            << " sort_compact_threads=" << cfg.benchmarkSortCompactThreads
+            << " row_host_extract_threads=" << cfg.benchmarkRowHostExtractThreads
+            << " deferral_threshold=" << cfg.benchmarkDeferralThreshold
+            << " defer_min_payload_bytes=" << cfg.benchmarkDeferMinPayloadBytes
+            << " gpu_batch_rows=" << FLAGS_cudf_gpu_batch_size_rows
+            << " streaming_groupby=" << FLAGS_streaming_groupby
+            << " phase_timers=" << FLAGS_phase_timers
+            << " cudf_distinct_join=" << FLAGS_cudf_distinct_join
+            << " cudf_probe_own_stream=" << FLAGS_cudf_probe_own_stream
+            << " row_probe_build_stream=" << FLAGS_row_probe_build_stream
+            << " cudf_no_gather_event=" << FLAGS_cudf_no_gather_event
+            << " gpu_transpose=" << FLAGS_gpu_transpose
+            << " col_pack_full=" << FLAGS_col_pack_full
+            << " cudf_pinned_exit=" << FLAGS_cudf_pinned_exit
+            << " row_exit_columnar=" << FLAGS_row_exit_columnar
+            << " pack_nt=" << FLAGS_pack_nt
+            << " concat_agg=" << FLAGS_concat_agg
+            << " concat_join=" << FLAGS_concat_join
+            << " concat_rows=" << FLAGS_concat_agg_rows
+            << std::endl;
+  cfg.benchmarkLogGatherTime = FLAGS_log_gather_time;
+  cfg.benchmarkPhaseTimers = FLAGS_phase_timers;
+  cfg.benchmarkDistinctHashJoin = FLAGS_cudf_distinct_join;
+  cfg.benchmarkProbeOwnStream = FLAGS_cudf_probe_own_stream;
+  cfg.benchmarkRowProbeBuildStream = FLAGS_row_probe_build_stream;
+  cfg.benchmarkNoGatherEvent = FLAGS_cudf_no_gather_event;
+  cfg.benchmarkGpuTranspose = FLAGS_gpu_transpose;
+  cfg.benchmarkColPackFull = FLAGS_col_pack_full;
+  cfg.benchmarkPinnedExit = FLAGS_cudf_pinned_exit;
+  cfg.benchmarkRowExitColumnar = FLAGS_row_exit_columnar;
+  cfg.benchmarkPackNt = FLAGS_pack_nt;
+  cfg.benchmarkConcatBeforeJoin = FLAGS_concat_join;
+  cfg.concatOptimizationEnabled = FLAGS_concat_agg;
+  if (FLAGS_concat_agg) {
+    // Concat target: explicit --concat_agg_rows, else aligned with the GPU
+    // batch size (the default 100K would re-batch to SMALLER than the
+    // conversion already produces).
+    cfg.batchSizeMinThreshold = FLAGS_concat_agg_rows > 0
+        ? FLAGS_concat_agg_rows
+        : FLAGS_cudf_gpu_batch_size_rows;
+  }
+  if (FLAGS_concat_join) {
+    // 2026-12-15: honour an explicit --concat_agg_rows, so a small crossing
+    // batch can be re-batched to a large probe batch on the GPU (before: the
+    // target was always the crossing batch size, i.e. a no-op re-batch).
+    cfg.batchSizeMinThreshold = FLAGS_concat_agg_rows > 0
+        ? FLAGS_concat_agg_rows
+        : FLAGS_cudf_gpu_batch_size_rows;
+  }
+  // Scans/filters/projects stay on the CPU; the per-operator fallback is
+  // what lets the plan mix CPU and GPU operators.
+  cfg.allowCpuFallback = true;
+
+  // Enable cuDF operators
+  cfg.streamingGroupbyEnabled = FLAGS_streaming_groupby;
+  if (FLAGS_gpu) {
+    cudf_velox::registerCudf();
+    cudf_velox::registerPrestoFunctions(
+        cudf_velox::CudfConfig::getInstance().functionNamePrefix);
+  }
 
   queryConfigs_[facebook::velox::cudf_velox::CudfFromVelox::kGpuBatchSizeRows] =
       std::to_string(FLAGS_cudf_gpu_batch_size_rows);
   queryConfigs_[core::QueryConfig::kMaxLocalExchangeBufferSize] =
       std::to_string(FLAGS_cudf_local_exchange_buffer_size);
+  queryConfigs_[facebook::velox::cudf_velox::CudfFromVelox::kPinnedPackSync] =
+      FLAGS_pinned_pack_sync;
+  if (FLAGS_batch_size > 0) {
+    const auto bs = std::to_string(FLAGS_batch_size);
+    queryConfigs_["preferred_output_batch_rows"] = bs;
+    queryConfigs_["max_output_batch_rows"] = bs;
+    queryConfigs_["preferred_output_batch_bytes"] =
+        std::to_string(1ULL << 30);
+  }
 }
 
 std::shared_ptr<config::ConfigBase>
@@ -185,7 +502,9 @@ CudfTpchBenchmark::listSplits(
 }
 
 void CudfTpchBenchmark::shutdown() {
-  cudf_velox::unregisterCudf();
+  if (FLAGS_gpu) {
+    cudf_velox::unregisterCudf();
+  }
   TpchBenchmark::shutdown();
 }
 

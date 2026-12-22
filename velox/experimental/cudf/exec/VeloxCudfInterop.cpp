@@ -35,6 +35,7 @@
 #include <arrow/io/interfaces.h>
 #include <arrow/table.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
@@ -136,12 +137,28 @@ bool isTypeSupportedByCudf(const TypePtr& type) {
 
 namespace with_arrow {
 
+int64_t& toVeloxD2HNanos() {
+  thread_local int64_t nanos = 0;
+  return nanos;
+}
+
 std::unique_ptr<cudf::table> toCudfTable(
     const facebook::velox::RowVectorPtr& veloxTable,
     facebook::velox::memory::MemoryPool* pool,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr,
     std::optional<std::string> timestampTimeZone) {
+  return toCudfTable(
+      veloxTable, pool, stream, mr, std::move(timestampTimeZone), nullptr);
+}
+
+std::unique_ptr<cudf::table> toCudfTable(
+    const facebook::velox::RowVectorPtr& veloxTable,
+    facebook::velox::memory::MemoryPool* pool,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr,
+    std::optional<std::string> timestampTimeZone,
+    ToCudfTiming* timing) {
   TimestampUnit unit;
   switch (CudfConfig::getInstance().timestampUnit) {
     case cudf::type_id::TIMESTAMP_NANOSECONDS:
@@ -169,6 +186,12 @@ std::unique_ptr<cudf::table> toCudfTable(
       .timestampTimeZone = timestampTimeZone,
       .exportVarbinaryAsString = true,
       .useDecimalTypeWidth = true};
+  auto tick = []() { return std::chrono::steady_clock::now(); };
+  auto elapsedNs = [](auto a, auto b) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count();
+  };
+
+  auto tpStart = tick();
   ArrowArray arrowArray;
   exportToArrow(
       std::dynamic_pointer_cast<facebook::velox::BaseVector>(veloxTable),
@@ -180,8 +203,10 @@ std::unique_ptr<cudf::table> toCudfTable(
       std::dynamic_pointer_cast<facebook::velox::BaseVector>(veloxTable),
       arrowSchema,
       arrowOptions);
+  auto tpExported = tick();
   auto tbl =
       cudf::from_arrow(&arrowSchema, &arrowArray, stream, withTempMr(mr));
+  auto tpFromArrow = tick();
 
   // Synchronize before releasing Arrow resources.  cudf::from_arrow uses
   // cudaMemcpyBatchAsync (CUDA 13.0+) with cudaMemcpySrcAccessOrderStream,
@@ -189,6 +214,12 @@ std::unique_ptr<cudf::table> toCudfTable(
   // each copy.  The Arrow arrays must therefore stay alive until the stream
   // has executed those copies.
   stream.sync();
+
+  if (timing) {
+    timing->exportNanos = elapsedNs(tpStart, tpExported);
+    timing->fromArrowNanos = elapsedNs(tpExported, tpFromArrow);
+    timing->syncNanos = elapsedNs(tpFromArrow, tick());
+  }
 
   // Release Arrow resources
   if (arrowArray.release) {
@@ -270,7 +301,14 @@ RowVectorPtr toVeloxColumn(
   //
   // seves 1/17/26
 
+  // Host wall of the result D2H: to_arrow_host performs every
+  // device-to-host copy for this table and synchronizes before returning,
+  // so bracketing it gives the transfer phase symmetric with the ingest's
+  // H2D wall. Accumulated per thread; CudfToVelox reports and resets it.
+  const auto tpD2H = std::chrono::steady_clock::now();
   auto arrowDeviceArray = cudf::to_arrow_host(table, stream, withTempMr(mr));
+  toVeloxD2HNanos() += std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - tpD2H).count();
   ArrowArray arrayCopy = arrowDeviceArray->array;
   arrowDeviceArray->array.release = nullptr;
 

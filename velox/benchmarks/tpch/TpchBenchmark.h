@@ -26,13 +26,22 @@ class TpchBenchmark : public facebook::velox::QueryBenchmarkBase {
 
   void runMain(std::ostream& out, facebook::velox::RunStats& runStats) override;
 
+  facebook::velox::exec::test::TpchPlan getQueryPlan(int32_t queryId) const {
+    return queryBuilder_->getQueryPlan(queryId);
+  }
+
   void runQuery(int32_t queryId) {
-    const auto planContext = queryBuilder_->getQueryPlan(queryId);
+    const auto planContext = getQueryPlan(queryId);
     run(planContext, queryConfigs_);
   }
 
  protected:
   std::unordered_map<std::string, std::string> queryConfigs_;
+
+  /// Creates the TPC-H query builder; the cudf benchmark overrides this to
+  /// install the GPU experiment builder (extra query ids, same tables).
+  virtual std::shared_ptr<facebook::velox::exec::test::TpchQueryBuilder>
+  makeQueryBuilder() const;
 
  private:
   void initQueryBuilder();

@@ -16,6 +16,7 @@
 
 #include "velox/benchmarks/QueryBenchmarkBase.h"
 #include <folly/String.h>
+#include <algorithm>
 #include <iostream>
 #include "velox/common/base/SuccinctPrinter.h"
 #include "velox/common/caching/SsdCache.h"
@@ -56,6 +57,13 @@ DEFINE_bool(
     false,
     "Include custom statistics along with execution statistics");
 DEFINE_bool(include_results, false, "Include results in the output");
+DEFINE_int32(
+    include_results_max_rows,
+    0,
+    "Cap the number of result rows printed by --include_results (0 = all). "
+    "Exists so --include_results can serve as an eyeball sample on large "
+    "results without emitting one line per output row; --result_checksum is "
+    "what actually covers every row and column.");
 DEFINE_int32(num_drivers, 4, "Number of drivers");
 
 DEFINE_int32(num_splits_per_file, 10, "Number of splits per file");
@@ -64,7 +72,22 @@ DEFINE_int32(
     0,
     "GB of process memory for cache and query.. if "
     "non-0, uses mmap to allocator and in-process data cache.");
+DEFINE_bool(
+    flatten_result,
+    true,
+    "Flatten dictionary/constant-encoded result vectors in the task sink "
+    "(on the driver thread, inside the timed window). GPU arms already emit "
+    "flat columns or native rows; this charges the CPU probe for "
+    "materializing its dictionary-wrapped probe-side output.");
 DEFINE_int32(num_repeats, 1, "Number of times to run each query");
+DEFINE_int32(
+    warmup,
+    0,
+    "Repeats discarded before the median (same protocol as the join "
+    "microbenchmark: all repeats run in ONE process, so pinned slots, "
+    "device pool, kernel modules and the file cache are warm after the "
+    "first). Per-repeat times are printed; 'Median execution time' is "
+    "over repeats >= warmup.");
 DEFINE_int32(num_io_threads, 8, "Threads for speculative IO");
 DEFINE_string(
     test_flags_file,
@@ -303,6 +326,114 @@ exec::test::AssertQueryBuilder QueryBenchmarkBase::makeQuery(
     builder.splits(nodeId, splits);
   }
   return builder;
+}
+
+void QueryBenchmarkBase::printResults(
+    const std::vector<RowVectorPtr>& results,
+    std::ostream& out) {
+  out << "Results:" << std::endl;
+  bool printType = true;
+  int64_t printed = 0;
+  for (const auto& vector : results) {
+    // Print RowType only once.
+    if (printType) {
+      out << vector->type()->asRow().toString() << std::endl;
+      printType = false;
+    }
+    for (vector_size_t i = 0; i < vector->size(); ++i) {
+      if (FLAGS_include_results_max_rows > 0 &&
+          printed >= FLAGS_include_results_max_rows) {
+        out << "... (truncated at " << FLAGS_include_results_max_rows
+            << " rows by --include_results_max_rows)" << std::endl;
+        return;
+      }
+      out << vector->toString(i) << std::endl;
+      ++printed;
+    }
+  }
+}
+
+std::pair<std::unique_ptr<TaskCursor>, std::vector<RowVectorPtr>>
+QueryBenchmarkBase::runWithResults(
+    const TpchPlan& tpchPlan,
+    const std::unordered_map<std::string, std::string>& queryConfigs) {
+  int32_t repeat = 0;
+  std::vector<double> repeatMs;
+  try {
+    for (;;) {
+      CursorParameters params;
+      // Do not copy result vectors into the cursor (2026-08-25): the copy is
+      // a harness artifact paid by every arm, and it would flatten a
+      // native-layout result (HostRowVector) into an empty RowVector. The
+      // task outlives result printing, so the originals stay valid.
+      params.copyResult = false;
+      // Materialize encoded (dictionary-wrapped) results on the driver thread
+      // so every arm delivers materialized output inside the timed window.
+      params.flattenResult = FLAGS_flatten_result;
+      params.maxDrivers = FLAGS_num_drivers;
+      params.planNode = tpchPlan.plan;
+      params.queryConfigs = queryConfigs;
+      for (const auto& [key, value] : config_) {
+        params.queryConfigs[key] = value;
+      }
+      const int numSplitsPerFile = FLAGS_num_splits_per_file;
+
+      auto addSplits = [&](TaskCursor* taskCursor) {
+        auto& task = taskCursor->task();
+        if (!taskCursor->noMoreSplits()) {
+          for (const auto& entry : tpchPlan.dataFiles) {
+            for (const auto& path : entry.second) {
+              auto splits = listSplits(path, numSplitsPerFile, tpchPlan);
+              for (auto split : splits) {
+                task->addSplit(entry.first, exec::Split(std::move(split)));
+              }
+            }
+            task->noMoreSplits(entry.first);
+          }
+        }
+        taskCursor->setNoMoreSplits();
+        return ContinueFuture::makeEmpty();
+      };
+      auto cursor = TaskCursor::create(params);
+      std::vector<RowVectorPtr> results;
+      // Waits for the task (and its drivers) to finish before returning.
+      readCursorAsync(
+          *cursor, addSplits, 5'000'000, [&](const RowVectorPtr& vector) {
+            results.push_back(vector);
+          });
+      // Query-level engine-tracked footprint: peak of the task's root memory
+      // pool (all operator pools are children). Per-operator peaks occur at
+      // different times and cannot be summed into a query-level number.
+      std::cout << "Query peak memory bytes: "
+                << cursor->task()->pool()->peakBytes() << std::endl;
+      {
+        const auto stats = cursor->task()->taskStats();
+        const double ms = static_cast<double>(
+            stats.executionEndTimeMs - stats.executionStartTimeMs);
+        repeatMs.push_back(ms);
+        std::cout << "Repeat " << repeat << " execution time: " << ms
+                  << " ms" << (repeat < FLAGS_warmup ? " (warmup)" : "")
+                  << std::endl;
+      }
+      if (++repeat >= FLAGS_num_repeats) {
+        std::vector<double> warm(
+            repeatMs.begin() +
+                std::min<size_t>(FLAGS_warmup, repeatMs.size() - 1),
+            repeatMs.end());
+        std::sort(warm.begin(), warm.end());
+        const double median = warm.size() % 2
+            ? warm[warm.size() / 2]
+            : (warm[warm.size() / 2 - 1] + warm[warm.size() / 2]) / 2;
+        std::cout << "Median execution time: " << median << " ms (over "
+                  << warm.size() << " warm repeats, min " << warm.front()
+                  << " ms, max " << warm.back() << " ms)" << std::endl;
+        return {std::move(cursor), std::move(results)};
+      }
+    }
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "Query terminated with: " << e.what();
+    return {nullptr, std::vector<RowVectorPtr>()};
+  }
 }
 
 exec::TaskPtr QueryBenchmarkBase::run(

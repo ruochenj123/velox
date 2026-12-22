@@ -331,4 +331,20 @@ std::unique_ptr<VectorSerde::Options> getVectorSerdeOptions(
     std::optional<float> minCompressionRatio = std::nullopt,
     int32_t minCompressionPageSizeBytes = 0);
 
+/// Nominal per-row byte width of a payload column used by the hybrid-layout
+/// eligibility gates (hybrid_join_min_payload_bytes /
+/// hybrid_sort_min_payload_bytes): exact size for fixed-width types, 32 for
+/// VARCHAR/VARBINARY (16-byte StringView + 16 bytes nominal out-of-line
+/// body), 16 for other variable-width types.
+inline int64_t hybridPayloadNominalWidth(const TypePtr& type) {
+  if (type->isFixedWidth()) {
+    return type->cppSizeInBytes();
+  }
+  if (type->kind() == TypeKind::VARCHAR ||
+      type->kind() == TypeKind::VARBINARY) {
+    return 32;
+  }
+  return 16;
+}
+
 } // namespace facebook::velox::exec

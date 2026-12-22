@@ -19,7 +19,7 @@ add_subdirectory(functions)
 add_subdirectory(serializers)
 add_subdirectory(vector)
 
-if(VELOX_BUILD_TESTING)
+if(VELOX_BUILD_TESTING OR VELOX_ENABLE_BENCHMARKS)
   add_subdirectory(tests)
 elseif(VELOX_BUILD_TEST_UTILS)
   add_subdirectory(tests/utils)

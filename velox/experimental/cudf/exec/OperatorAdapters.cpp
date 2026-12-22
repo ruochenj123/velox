@@ -29,12 +29,14 @@
 #include "velox/experimental/cudf/exec/CudfHashJoin.h"
 #include "velox/experimental/cudf/exec/CudfLimit.h"
 #include "velox/experimental/cudf/exec/CudfLocalMerge.h"
+#include "velox/experimental/cudf/exec/RowHashJoin.h"
 #include "velox/experimental/cudf/exec/CudfLocalPartition.h"
 #include "velox/experimental/cudf/exec/CudfMarkDistinct.h"
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/CudfOrderBy.h"
 #include "velox/experimental/cudf/exec/CudfReduce.h"
 #include "velox/experimental/cudf/exec/CudfRowNumber.h"
+#include "velox/experimental/cudf/exec/RowOrderBy.h"
 #include "velox/experimental/cudf/exec/CudfTopN.h"
 #include "velox/experimental/cudf/exec/CudfTopNRowNumber.h"
 #include "velox/experimental/cudf/exec/CudfWindow.h"
@@ -177,6 +179,25 @@ const OperatorAdapter* OperatorAdapterRegistry::findAdapter(
   // Note: It is possible to have priority based adapter search.
   // But this is not implemented because it is not needed for now.
   return nullptr;
+}
+
+const OperatorAdapter* OperatorAdapterRegistry::findRunnableAdapter(
+    const exec::Operator* op,
+    const core::PlanNodePtr& planNode,
+    exec::DriverCtx* ctx) const {
+  const OperatorAdapter* first = nullptr;
+  for (const auto& adapter : adapters_) {
+    if (!adapter->canHandle(op)) {
+      continue;
+    }
+    if (first == nullptr) {
+      first = adapter.get();
+    }
+    if (planNode != nullptr && adapter->canRunOnGPU(op, planNode, ctx)) {
+      return adapter.get();
+    }
+  }
+  return first;
 }
 
 const std::vector<std::unique_ptr<OperatorAdapter>>&
@@ -324,6 +345,40 @@ class TableScanAdapter : public OperatorAdapter {
   }
 };
 
+/// Approximate width of one row of `type`, in bytes.
+///
+/// Used to decide whether a scan-adjacent projection actually REDUCES what has
+/// to cross PCIe (see FilterProjectAdapter::canRunOnGPU). Only the comparison
+/// matters, not the absolute value, so fixed-width types use their real widths
+/// and VARCHAR gets a nominal charge -- enough for "did this projection drop a
+/// string column?" to come out the right way.
+static int64_t estimateRowBytes(const RowTypePtr& type) {
+  int64_t bytes = 0;
+  for (auto i = 0; i < type->size(); i++) {
+    switch (type->childAt(i)->kind()) {
+      case TypeKind::BOOLEAN:
+      case TypeKind::TINYINT:
+        bytes += 1;
+        break;
+      case TypeKind::SMALLINT:
+        bytes += 2;
+        break;
+      case TypeKind::INTEGER: // includes DATE (logical type over INTEGER)
+      case TypeKind::REAL:
+        bytes += 4;
+        break;
+      case TypeKind::VARCHAR:
+      case TypeKind::VARBINARY:
+        bytes += 16; // nominal: strings are the thing we most want to drop
+        break;
+      default: // BIGINT, DOUBLE, TIMESTAMP, ...
+        bytes += 8;
+        break;
+    }
+  }
+  return bytes;
+}
+
 /// FilterProjectAdapter - Replaces with CudfFilterProject
 class FilterProjectAdapter : public OperatorAdapter {
  public:
@@ -348,6 +403,72 @@ class FilterProjectAdapter : public OperatorAdapter {
     auto projectPlanNode =
         std::dynamic_pointer_cast<const core::ProjectNode>(planNode);
     auto filterNode = filterProjectOp->filterNode();
+
+    // [Benchmark] Keep this FilterProject on the CPU, moving the Velox->cuDF
+    // (H2D) boundary to *after* it, so that fewer bytes cross PCIe.
+    //
+    // This is a PER-NODE decision, not a global switch. canRunOnGPU is called
+    // once per FilterProject operator with that operator's own plan node, so we
+    // answer differently for each. Two conditions must BOTH hold:
+    //
+    //   (1) SCAN-ADJACENT. The operator's input must come straight from a
+    //       TableScan, i.e. it sits BEFORE the H2D boundary already. A
+    //       mid-pipeline FilterProject is on the GPU; forcing it to the CPU
+    //       would insert a D2H/H2D round trip (e.g. TPC-H Q7's post-join
+    //       filter, Q8's post-aggregation division).
+    //
+    //   (2) IT MUST ACTUALLY REDUCE TRANSFERRED DATA. Either it filters (fewer
+    //       ROWS cross PCIe) or its output row is narrower than its input row
+    //       (fewer BYTES per row). A widening projection on the CPU sends MORE
+    //       data, defeating the purpose -- e.g. year(o_orderdate) turns a
+    //       4-byte DATE into an 8-byte BIGINT, so it belongs on the GPU, while
+    //       l_extendedprice*(1-l_discount) folds two 8-byte doubles into one
+    //       and belongs on the CPU.
+    //
+    // Together this is a cost-based placement of the H2D boundary rather than a
+    // benchmark flag: put the boundary after any scan-adjacent projection that
+    // shrinks what has to be transferred.
+    if (CudfConfig::getInstance().benchmarkKeepProjectOnCpu) {
+      // The operator's true upstream: when a Filter and a Project are fused
+      // into one FilterProject, planNode is the ProjectNode and its source is
+      // the FilterNode, so step through the filter to find the real source.
+      core::PlanNodePtr srcNode;
+      if (filterNode) {
+        srcNode = filterNode->sources()[0];
+      } else if (projectPlanNode) {
+        srcNode = projectPlanNode->sources()[0];
+      }
+
+      const bool scanAdjacent =
+          srcNode != nullptr &&
+          std::dynamic_pointer_cast<const core::TableScanNode>(srcNode) !=
+              nullptr;
+
+      bool reducesTransfer = (filterNode != nullptr); // drops rows
+      if (!reducesTransfer && srcNode != nullptr) {
+        reducesTransfer = estimateRowBytes(planNode->outputType()) <
+            estimateRowBytes(srcNode->outputType());
+      }
+      // Row-wise benchmark pipelines pack rows on the CPU (CudfFromVelox
+      // pinned pack / keys-only pack), so a scan-adjacent projection — e.g.
+      // computed join-key columns for the multi-key / duplicate-key matcher
+      // benchmarks — must stay UPSTREAM of the pack even when it widens the
+      // row: the row/boundary join operators consume its output directly and
+      // a GPU CudfFilterProject between pack and join would break the
+      // RowStoreVector format contract.
+      if (CudfConfig::getInstance().benchmarkRowWiseGather) {
+        reducesTransfer = true;
+      }
+
+      if (scanAdjacent && reducesTransfer) {
+        LOG_FALLBACK(
+            "FilterProject kept on CPU (scan-adjacent and reduces H2D), "
+            "PlanNode id: {}",
+            planNode->id());
+        return false;
+      }
+      // Otherwise fall through: run it on the GPU like any other operator.
+    }
 
     // cuDF sizes an expression result from an input column. Over a
     // zero-column input a filter has nothing to evaluate against, and only
@@ -813,6 +934,84 @@ class NestedLoopJoinProbeAdapter : public CudfNestedLoopJoinBaseAdapter {
   }
 };
 
+/// RowHashJoinBuildAdapter - Replaces with RowHashJoinBuild (row-wise gather)
+class RowHashJoinBuildAdapter : public OperatorAdapter {
+ public:
+  RowHashJoinBuildAdapter() : OperatorAdapter("RowHashJoinBuild") {}
+
+  bool canHandle(const exec::Operator* op) const override {
+    return dynamic_cast<const exec::HashBuild*>(op) != nullptr;
+  }
+
+  bool canRunOnGPU(
+      const exec::Operator* op,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* /*ctx*/) const override {
+    if (!canHandle(op)) return false;
+    auto joinPlanNode =
+        std::dynamic_pointer_cast<const core::HashJoinNode>(planNode);
+    if (!joinPlanNode) return false;
+    // Row-wise only supports inner join, no filter
+    return joinPlanNode->joinType() == core::JoinType::kInner &&
+           !joinPlanNode->filter();
+  }
+
+  bool acceptsGpuInput() const override { return true; }
+  bool producesGpuOutput() const override { return false; }
+
+  std::vector<std::unique_ptr<exec::Operator>> createReplacements(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* ctx,
+      int32_t operatorId) const override {
+    auto joinPlanNode =
+        std::dynamic_pointer_cast<const core::HashJoinNode>(planNode);
+    std::vector<std::unique_ptr<exec::Operator>> result;
+    result.push_back(
+        std::make_unique<RowHashJoinBuild>(operatorId, ctx, joinPlanNode));
+    return result;
+  }
+};
+
+/// RowHashJoinProbeAdapter - Replaces with RowHashJoinProbe (row-wise gather)
+class RowHashJoinProbeAdapter : public OperatorAdapter {
+ public:
+  RowHashJoinProbeAdapter() : OperatorAdapter("RowHashJoinProbe") {}
+
+  bool canHandle(const exec::Operator* op) const override {
+    return dynamic_cast<const exec::HashProbe*>(op) != nullptr;
+  }
+
+  bool canRunOnGPU(
+      const exec::Operator* op,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* /*ctx*/) const override {
+    if (!canHandle(op)) return false;
+    auto joinPlanNode =
+        std::dynamic_pointer_cast<const core::HashJoinNode>(planNode);
+    if (!joinPlanNode) return false;
+    return joinPlanNode->joinType() == core::JoinType::kInner &&
+           !joinPlanNode->filter();
+  }
+
+  bool acceptsGpuInput() const override { return true; }
+  bool producesGpuOutput() const override { return true; }
+
+  std::vector<std::unique_ptr<exec::Operator>> createReplacements(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* ctx,
+      int32_t operatorId) const override {
+    auto joinPlanNode =
+        std::dynamic_pointer_cast<const core::HashJoinNode>(planNode);
+    std::vector<std::unique_ptr<exec::Operator>> result;
+
+    result.push_back(
+        std::make_unique<RowHashJoinProbe>(operatorId, ctx, joinPlanNode));
+    return result;
+  }
+};
+
 /// OrderByAdapter - Replaces with CudfOrderBy
 class OrderByAdapter : public OperatorAdapter {
  public:
@@ -858,6 +1057,79 @@ class OrderByAdapter : public OperatorAdapter {
     std::vector<std::unique_ptr<exec::Operator>> result;
     result.push_back(
         std::make_unique<CudfOrderBy>(operatorId, ctx, orderByPlanNode));
+    return result;
+  }
+};
+
+/// RowOrderByAdapter - Replaces OrderBy with RowOrderBy (row-wise GPU sort,
+/// branch row-sort 2026-08-24). Registered ahead of OrderByAdapter when
+/// benchmarkRowSort is on; takes the row pack's RowStoreVector input, so it
+/// applies only to a sort fed from the CPU scan (canRunOnGPU).
+class RowOrderByAdapter : public OperatorAdapter {
+ public:
+  RowOrderByAdapter() : OperatorAdapter("RowOrderBy") {}
+
+  bool canHandle(const exec::Operator* op) const override {
+    return dynamic_cast<const exec::OrderBy*>(op) != nullptr;
+  }
+
+  bool canRunOnGPU(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* /*ctx*/) const override {
+    auto sort = std::dynamic_pointer_cast<const core::OrderByNode>(planNode);
+    if (sort == nullptr) {
+      return false;
+    }
+    // The row sort takes the row pack's output only: it applies when the
+    // sort is the FIRST GPU operator of its pipeline, i.e. its input comes
+    // from the CPU scan (through Filter/Project and optionally a gather
+    // LocalPartition). A sort fed by a GPU operator (aggregation, cudf
+    // join, ...) stays cudf's OrderBy on columnar input.
+    core::PlanNodePtr n =
+        sort->sources().empty() ? nullptr : sort->sources()[0];
+    while (n != nullptr) {
+      if (std::dynamic_pointer_cast<const core::TableScanNode>(n)) {
+        return true;
+      }
+      // Sort-after-join (reinstated 2026-09-10): a row-native join
+      // (inner, no filter, --row_table) emits RowStoreVector rows to the
+      // sort, which becomes the chain endpoint (DeferralPlan).
+      if (auto join =
+              std::dynamic_pointer_cast<const core::HashJoinNode>(n)) {
+        const auto& cfg = CudfConfig::getInstance();
+        return cfg.benchmarkRowTable && cfg.benchmarkRowWiseGather &&
+            join->joinType() == core::JoinType::kInner && !join->filter();
+      }
+      if (std::dynamic_pointer_cast<const core::FilterNode>(n) ||
+          std::dynamic_pointer_cast<const core::ProjectNode>(n) ||
+          std::dynamic_pointer_cast<const core::LocalPartitionNode>(n)) {
+        n = n->sources().empty() ? nullptr : n->sources()[0];
+        continue;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  bool acceptsGpuInput() const override {
+    return true;
+  }
+
+  bool producesGpuOutput() const override {
+    return true;
+  }
+
+  std::vector<std::unique_ptr<exec::Operator>> createReplacements(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* ctx,
+      int32_t operatorId) const override {
+    auto orderByPlanNode =
+        std::dynamic_pointer_cast<const core::OrderByNode>(planNode);
+    std::vector<std::unique_ptr<exec::Operator>> result;
+    result.push_back(
+        std::make_unique<RowOrderBy>(operatorId, ctx, orderByPlanNode));
     return result;
   }
 };
@@ -1163,7 +1435,23 @@ class AssignUniqueIdAdapter : public OperatorAdapter {
   }
 };
 
-/// ValuesAdapter - Keeps original operator
+/// ValuesAdapter - Keeps the original operator, but recognises GPU-RESIDENT input.
+///
+/// A ValuesNode holds RowVectorPtrs -- and CudfVector IS a RowVector. So a plan
+/// can be given vectors whose data already lives in GPU memory, and exec::Values
+/// will hand them straight to the next operator. That is how you benchmark the
+/// "data hot in GPU" regime that GPU-database papers actually measure: no I/O,
+/// no parquet decode, no H2D. The query is nothing but the query.
+///
+/// Without the check below this does not work. properties() AND-gates
+/// producesGpuOutput with canRunOnGPU, so returning canRunOnGPU=false (as this
+/// adapter used to, unconditionally) forces producesGpuOutput=false. ToCudf then
+/// inserts a CudfFromVelox after Values -- which would try to Arrow-convert data
+/// that is ALREADY on the device, i.e. a pointless D2H followed by an H2D.
+///
+/// We still keep the original exec::Values operator (keepOperator + empty
+/// createReplacements); all that changes is that we tell ToCudf its output is
+/// already on the GPU, so no conversion boundary is inserted.
 class ValuesAdapter : public OperatorAdapter {
  public:
   ValuesAdapter() : OperatorAdapter("Values") {}
@@ -1176,18 +1464,35 @@ class ValuesAdapter : public OperatorAdapter {
       const exec::Operator* /*op*/,
       const core::PlanNodePtr& planNode,
       exec::DriverCtx* /*ctx*/) const override {
+    // GPU-resident iff every value the node holds is a CudfVector.
+    auto valuesNode =
+        std::dynamic_pointer_cast<const core::ValuesNode>(planNode);
+    if (valuesNode != nullptr && !valuesNode->values().empty()) {
+      bool allGpu = true;
+      for (const auto& v : valuesNode->values()) {
+        if (std::dynamic_pointer_cast<CudfVector>(v) == nullptr) {
+          allGpu = false;
+          break;
+        }
+      }
+      if (allGpu) {
+        return true;
+      }
+    }
     LOG_FALLBACK(
-        "Values operator not supported on cuDF, PlanNode id: {}",
+        "Values operator not supported on cuDF (values are not CudfVectors), "
+        "PlanNode id: {}",
         planNode->id());
     return false;
   }
 
   bool acceptsGpuInput() const override {
-    return false;
+    return false; // it is a source; it has no input
   }
 
   bool producesGpuOutput() const override {
-    return false;
+    // Only consulted when canRunOnGPU is true, i.e. the values ARE CudfVectors.
+    return true;
   }
 
   std::vector<std::unique_ptr<exec::Operator>> createReplacements(
@@ -1711,10 +2016,21 @@ void registerAllOperatorAdapters() {
   registry.registerAdapter(std::make_unique<TableScanAdapter>());
   registry.registerAdapter(std::make_unique<FilterProjectAdapter>());
   registry.registerAdapter(std::make_unique<AggregationAdapter>());
+  if (CudfConfig::getInstance().benchmarkRowWiseGather) {
+    // Row-wise joins first; the columnar cudf join adapters stay registered
+    // behind them so join types the row path does not implement
+    // (semi/anti/filtered/outer) run on the GPU via cudf rather than falling
+    // back to the CPU (see findRunnableAdapter).
+    registry.registerAdapter(std::make_unique<RowHashJoinBuildAdapter>());
+    registry.registerAdapter(std::make_unique<RowHashJoinProbeAdapter>());
+  }
   registry.registerAdapter(std::make_unique<HashJoinBuildAdapter>());
   registry.registerAdapter(std::make_unique<HashJoinProbeAdapter>());
   registry.registerAdapter(std::make_unique<NestedLoopJoinBuildAdapter>());
   registry.registerAdapter(std::make_unique<NestedLoopJoinProbeAdapter>());
+  if (CudfConfig::getInstance().benchmarkRowSort) {
+    registry.registerAdapter(std::make_unique<RowOrderByAdapter>());
+  }
   registry.registerAdapter(std::make_unique<OrderByAdapter>());
   registry.registerAdapter(std::make_unique<TopNAdapter>());
   registry.registerAdapter(std::make_unique<TopNRowNumberAdapter>());

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/CudfOrderBy.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
@@ -199,7 +200,24 @@ void CudfOrderBy::doNoMoreInput() {
   }
 
   auto stream = cudfGlobalStreamPool().get_stream();
+  // 2026-10-09: phase timers for the single-sort breakdown (stream events, only with
+  // --log_gather_time): concatenation of the input batches, sorted_order on the keys,
+  // and the column-wise gather of every column by the permutation.
+  const bool timed = CudfConfig::getInstance().benchmarkLogGatherTime;
+  cudaEvent_t ev[4];
+  if (timed) {
+    for (auto& e : ev) {
+      cudaEventCreate(&e);
+    }
+    cudaEventRecord(ev[0], stream.get());
+  }
   // Using the output memory resource to allow spilling to CPU memory.
+  // When timed, keep the inputs alive until after the concat end event so that
+  // their host-side destruction is not counted as concatenation time (2026-10-12).
+  std::vector<CudfVectorPtr> keepInputsAlive;
+  if (timed) {
+    keepInputsAlive = inputs_;
+  }
   auto tbl = getConcatenatedTable(
       std::exchange(inputs_, {}), outputType_, stream, get_output_mr());
 
@@ -211,8 +229,61 @@ void CudfOrderBy::doNoMoreInput() {
         "The concatenated table does not hold the merge exchange input rows");
   }
 
-  auto result = mergeRuns ? mergeSortedRuns(tbl->view(), splitPoints, stream)
-                          : sortRows(tbl->view(), stream);
+  std::unique_ptr<cudf::table> result;
+  if (timed && !mergeRuns) {
+    // Timed single sort: cudf::sort_by_key(values, keys) is
+    // gather(values, sorted_order(keys)); run as its two steps (same kernels)
+    // so the sort and the gather are timed separately.
+    auto keys = tbl->view().select(sortKeys_);
+    auto values = tbl->view();
+    // cudf::sort_by_key(values, keys, ...) is gather(values, sorted_order(keys)); written out
+    // as its two steps (same kernels) so the sort and the gather can be timed separately.
+    if (timed) {
+      cudaEventRecord(ev[1], stream.get());
+    }
+    auto perm = cudf::sorted_order(
+        keys, columnOrder_, nullOrder_, stream, withTempMr(get_output_mr()));
+    if (timed) {
+      cudaEventRecord(ev[2], stream.get());
+    }
+    result = cudf::gather(
+        values,
+        perm->view(),
+        cudf::out_of_bounds_policy::DONT_CHECK,
+        stream,
+        withTempMr(get_output_mr()));
+    if (timed) {
+      cudaEventRecord(ev[3], stream.get());
+      cudaEventSynchronize(ev[3]);
+      float ms[3] = {0, 0, 0};
+      for (int i = 0; i < 3; i++) {
+        cudaEventElapsedTime(&ms[i], ev[i], ev[i + 1]);
+      }
+      const char* names[3] = {
+          "cudfSortConcatDevNanos", "cudfSortKeysDevNanos", "cudfSortGatherDevNanos"};
+      for (int i = 0; i < 3; i++) {
+        addRuntimeStat(
+            names[i],
+            RuntimeCounter(
+                static_cast<int64_t>(ms[i] * 1e6), RuntimeCounter::Unit::kNanos));
+      }
+      for (auto& e : ev) {
+        cudaEventDestroy(e);
+      }
+      // Destroy the inputs only after the last phase event, so that no phase window
+      // includes their host-side destruction (2026-10-12).
+      keepInputsAlive.clear();
+    }
+  } else {
+    result = mergeRuns ? mergeSortedRuns(tbl->view(), splitPoints, stream)
+                       : sortRows(tbl->view(), stream);
+    if (timed) {
+      for (auto& e : ev) {
+        cudaEventDestroy(e);
+      }
+      keepInputsAlive.clear();
+    }
+  }
   auto const size = result->num_rows();
   outputTable_ = std::make_shared<CudfVector>(
       pool(), outputType_, size, std::move(result), stream);

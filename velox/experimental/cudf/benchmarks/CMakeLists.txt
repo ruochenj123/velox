@@ -14,7 +14,8 @@
 
 # --- TPC-H benchmarks ---
 
-add_executable(velox_cudf_tpch_benchmark CudfTpchBenchmark.cpp)
+add_executable(velox_cudf_tpch_benchmark CudfTpchBenchmark.cpp
+                                          GpuSynthQueryBuilder.cpp)
 
 target_link_libraries(
   velox_cudf_tpch_benchmark

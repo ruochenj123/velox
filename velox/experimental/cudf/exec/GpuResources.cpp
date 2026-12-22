@@ -49,7 +49,12 @@ cuda::mr::any_resource<cuda::mr::device_accessible> createMemoryResource(
         rmm::mr::cuda_memory_resource{},
         rmm::percent_of_free_device_memory(percent));
   } else if (mode == "async") {
-    return rmm::mr::cuda_async_memory_resource{};
+    // Primed with `percent` of free device memory (our fork, 2026-08-22): the
+    // async pool otherwise starts empty and grows on first touch, and those
+    // growth steps landed on the critical path of every first probe/build call
+    // (hundreds of ms per driver at 1M-row batches). Applies to every design.
+    return rmm::mr::cuda_async_memory_resource{
+        rmm::percent_of_free_device_memory(percent)};
   } else if (mode == "arena") {
     return rmm::mr::arena_memory_resource(
         rmm::mr::cuda_memory_resource{},

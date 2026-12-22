@@ -47,8 +47,13 @@ add_library(
   DecimalAggregationState.cpp
   GpuCapabilities.cpp
   GpuResources.cpp
+  GpuRowHashTable.cu
+  GpuRowOps.cu
+  HybridContainer.cpp
   OperatorAdapters.cpp
   PrestoAggregateFunctions.cpp
+  RowHashJoin.cpp
+  RowOrderBy.cpp
   SparkAggregateFunctions.cpp
   ToCudf.cpp
   Utilities.cpp
@@ -83,3 +88,5 @@ if(VELOX_ENABLE_UCX_EXCHANGE)
 endif()
 
 target_compile_options(velox_cudf_exec PRIVATE -Wno-missing-field-initializers)
+
+set_target_properties(velox_cudf_exec PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)

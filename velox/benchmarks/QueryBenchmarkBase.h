@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include "velox/exec/Cursor.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/TpchQueryBuilder.h"
 
@@ -61,6 +62,21 @@ class QueryBenchmarkBase {
   exec::TaskPtr run(
       const exec::test::TpchPlan& tpchPlan,
       const std::unordered_map<std::string, std::string>& queryConfigs = {});
+
+  /// Paper harness (2026-12-22 port of the pre-#20482 cursor runner): runs
+  /// the query --num_repeats times in one process, prints per-repeat times,
+  /// the median over repeats >= --warmup and the task's peak memory, and
+  /// returns the cursor and the uncopied result batches of the last run, or
+  /// {nullptr, {}} if a run failed.
+  std::pair<std::unique_ptr<exec::TaskCursor>, std::vector<RowVectorPtr>>
+  runWithResults(
+      const exec::test::TpchPlan& tpchPlan,
+      const std::unordered_map<std::string, std::string>& queryConfigs = {});
+
+  /// Prints 'results' (at most --include_results_max_rows rows if > 0).
+  void printResults(
+      const std::vector<RowVectorPtr>& results,
+      std::ostream& out);
 
   virtual std::vector<std::shared_ptr<connector::ConnectorSplit>> listSplits(
       const std::string& path,
