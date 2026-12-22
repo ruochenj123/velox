@@ -185,8 +185,9 @@ DEFINE_int32(concat_agg_rows, 0,
     "(0 = use cudf_gpu_batch_size_rows). Both concats share one target "
     "(CudfConfig::batchSizeMinThreshold).");
 DEFINE_bool(concat_agg, false,
-    "Insert CudfBatchConcat before every CudfHashAggregation (upstream "
-    "concatOptimizationEnabled): re-batch small inputs to the GPU agg.");
+    "Upstream concatOptimizationEnabled: CudfBatchConcat before every cuDF "
+    "aggregation AND (since upstream 08c2e67d0) before every cuDF hash-join "
+    "probe. Row probes are not re-batched by this switch (see --concat_join).");
 DEFINE_bool(concat_join, false,
     "Columnar arm: insert CudfBatchConcat before each probe (GPU re-batch "
     "to --concat_agg_rows if set, else cudf_gpu_batch_size_rows).");
@@ -197,14 +198,13 @@ DEFINE_bool(phase_timers, false,
     "build / match / gather in CudfHashJoin and RowHashJoin, each phase "
     "closed by a stream sync.");
 DEFINE_bool(cudf_probe_own_stream, false,
-    "Columnar arm (diagnostic): probe on each driver's own stream instead of "
-    "the shared build stream.");
+    "NO-OP since the 2026-12-22 rebase: upstream (2e1026b98) removed the "
+    "shared build stream, so every cuDF probe runs on its driver's stream.");
 DEFINE_bool(row_probe_build_stream, false,
     "Row arm (control): run RowHashProbe on the shared build stream with "
     "upstream's cross-stream events.");
 DEFINE_bool(cudf_no_gather_event, false,
-    "Columnar arm (diagnostic): the build stream does not wait for each "
-    "driver's gather.");
+    "NO-OP since the 2026-12-22 rebase (no shared build stream upstream).");
 DEFINE_bool(gpu_transpose, false,
     "Row arm (conversion site): pack the CPU batch column-major into pinned "
     "staging and transpose to rows on the GPU instead of packing rows on the "
@@ -222,8 +222,7 @@ DEFINE_bool(row_exit_columnar, false,
     "Row join at a CPU exit: transpose rows -> cuDF columns on the GPU and "
     "exit through CudfToVelox (columnar crossing at both ends).");
 DEFINE_bool(cudf_distinct_join, false,
-    "Columnar arm: probe with cudf::distinct_hash_join (FK->PK only; unique "
-    "build keys, inner join without filter) instead of cudf::hash_join.");
+    "NOT PORTED to the 2026-12-22 upstream rebase (rejected at startup).");
 DEFINE_int32(batch_size, 0,
     "Engine output batch rows (preferred/max); 0 = Velox default (1024).");
 DEFINE_string(pinned_pack_sync, "auto",
@@ -398,6 +397,9 @@ void CudfTpchBenchmark::initialize() {
             << std::endl;
   cfg.benchmarkLogGatherTime = FLAGS_log_gather_time;
   cfg.benchmarkPhaseTimers = FLAGS_phase_timers;
+  VELOX_USER_CHECK(
+      !FLAGS_cudf_distinct_join,
+      "--cudf_distinct_join is not ported to the 2026-12-22 upstream rebase");
   cfg.benchmarkDistinctHashJoin = FLAGS_cudf_distinct_join;
   cfg.benchmarkProbeOwnStream = FLAGS_cudf_probe_own_stream;
   cfg.benchmarkRowProbeBuildStream = FLAGS_row_probe_build_stream;

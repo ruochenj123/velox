@@ -784,7 +784,11 @@ class HashJoinProbeAdapter : public CudfHashJoinBaseAdapter {
         std::dynamic_pointer_cast<const core::HashJoinNode>(planNode);
 
     std::vector<std::unique_ptr<exec::Operator>> result;
-    if (CudfConfig::getInstance().concatOptimizationEnabled) {
+    // Upstream (08c2e67d0) re-batches before the probe under the same switch
+    // as the aggregation concat; [Benchmark] --concat_join asks for the probe
+    // re-batch alone.
+    if (CudfConfig::getInstance().concatOptimizationEnabled ||
+        CudfConfig::getInstance().benchmarkConcatBeforeJoin) {
       result.push_back(
           std::make_unique<CudfBatchConcat>(operatorId, ctx, joinPlanNode));
     }
@@ -1005,6 +1009,22 @@ class RowHashJoinProbeAdapter : public OperatorAdapter {
     auto joinPlanNode =
         std::dynamic_pointer_cast<const core::HashJoinNode>(planNode);
     std::vector<std::unique_ptr<exec::Operator>> result;
+
+    // [Benchmark] --concat_join: GPU re-batching is ORTHOGONAL to the
+    // row/column layout choice, so the row path gets it too (with BOTH given
+    // large probe batches, does the layout still win?).
+    //
+    // HEAD OF THE CHAIN ONLY. CudfBatchConcat requires CudfVector input;
+    // consecutive RowHashJoinProbes pass RowStoreVector to each other, so a
+    // concat in front of a downstream row probe would crash. One concat at the
+    // head is also sufficient: its batch size propagates down the chain.
+    const bool isChainHead =
+        std::dynamic_pointer_cast<const core::HashJoinNode>(
+            joinPlanNode->sources()[0]) == nullptr;
+    if (CudfConfig::getInstance().benchmarkConcatBeforeJoin && isChainHead) {
+      result.push_back(
+          std::make_unique<CudfBatchConcat>(operatorId, ctx, joinPlanNode));
+    }
 
     result.push_back(
         std::make_unique<RowHashJoinProbe>(operatorId, ctx, joinPlanNode));

@@ -54,7 +54,10 @@
 #include <cuda/stream>
 #include <nvtx3/nvtx3.hpp>
 
+#include <folly/ScopeGuard.h>
+
 #include <algorithm>
+#include <chrono>
 #include <exception>
 #include <iterator>
 #include <optional>
@@ -179,6 +182,14 @@ void CudfHashJoinBuild::buildAndPublish(std::vector<CudfVectorPtr> inputs) {
        joinNode_->isLeftSemiProjectJoin());
 
   std::vector<std::shared_ptr<cudf::hash_join>> hashObjects;
+  // [Benchmark] --phase_timers: wall time of the hash-table construction.
+  const bool phaseTimers = CudfConfig::getInstance().benchmarkPhaseTimers;
+  if (phaseTimers) {
+    // Open the phase on a drained stream: the batch concatenation above must
+    // not be charged to the hash-table construction.
+    stream.sync();
+  }
+  const auto tpHashBuild = std::chrono::steady_clock::now();
   for (auto i = 0; i < tbls.size(); i++) {
     hashObjects.push_back(
         (buildHashJoin) ? std::make_shared<cudf::hash_join>(
@@ -198,6 +209,25 @@ void CudfHashJoinBuild::buildAndPublish(std::vector<CudfVectorPtr> inputs) {
         VLOG(2) << "hashObject " << i << " is *** nullptr\n";
       }
     }
+  }
+
+  if (phaseTimers) {
+    int64_t nullableKeys = 0;
+    for (auto const& tbl : tbls) {
+      for (auto k : buildKeyIndices) {
+        nullableKeys += tbl->view().column(k).nullable() ? 1 : 0;
+      }
+    }
+    addRuntimeStat("buildKeyNullableCols", RuntimeCounter(nullableKeys));
+    // The constructors may insert asynchronously: close the phase with a sync.
+    stream.sync();
+    addRuntimeStat(
+        "hashBuildHostNanos",
+        RuntimeCounter(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - tpHashBuild)
+                .count(),
+            RuntimeCounter::Unit::kNanos));
   }
 
   auto buildReadyEvent = std::make_shared<CudaEvent>(cudaEventDisableTiming);
@@ -498,6 +528,14 @@ CudfHashJoinProbe::JoinOutput CudfHashJoinProbe::unfilteredOutput(
     cuda::stream_ref stream) {
   auto const numRows = static_cast<vector_size_t>(
       std::max(leftIndicesCol.size(), rightIndicesCol.size()));
+  // [Benchmark] --log_gather_time: device time of the output gathers.
+  const bool timeGather = CudfConfig::getInstance().benchmarkLogGatherTime;
+  cudaEvent_t gatherStart, gatherEnd;
+  if (timeGather) {
+    cudaEventCreate(&gatherStart);
+    cudaEventCreate(&gatherEnd);
+    cudaEventRecord(gatherStart, stream.get());
+  }
   auto joinedCols = outputLayout_.gatherOutputColumns(
       leftTableView,
       leftIndicesCol,
@@ -506,7 +544,21 @@ CudfHashJoinProbe::JoinOutput CudfHashJoinProbe::unfilteredOutput(
       outputType_->names().size(),
       oobPolicy,
       stream);
+  if (timeGather) {
+    cudaEventRecord(gatherEnd, stream.get());
+  }
   stream.sync();
+  if (timeGather) {
+    float ms = 0;
+    cudaEventSynchronize(gatherEnd);
+    cudaEventElapsedTime(&ms, gatherStart, gatherEnd);
+    addRuntimeStat(
+        "cudfGatherWallNanos",
+        RuntimeCounter(
+            static_cast<int64_t>(ms * 1e6), RuntimeCounter::Unit::kNanos));
+    cudaEventDestroy(gatherStart);
+    cudaEventDestroy(gatherEnd);
+  }
   return {std::make_unique<cudf::table>(std::move(joinedCols)), numRows};
 }
 
@@ -656,8 +708,62 @@ std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::innerJoin(
 
     // left = probe, right = build
     VELOX_CHECK_NOT_NULL(hb);
+    // [Benchmark] --phase_timers: match finding vs. output gather (wall).
+    // Upstream probes on this driver's own stream (no shared build stream
+    // since 2e1026b98), so one stream drain opens and closes each phase.
+    const bool phaseTimers = CudfConfig::getInstance().benchmarkPhaseTimers;
+    if (phaseTimers) {
+      // Open the phase on a drained probe stream (input conversion tails).
+      stream.sync();
+    }
+    const auto tpMatcher = std::chrono::steady_clock::now();
     auto [leftJoinIndices, rightJoinIndices] = hb->inner_join(
         leftTableView.select(leftKeyIndices_), std::nullopt, stream, tempMrs());
+    // Diagnostic split of the matcher phase: the inner_join call itself vs.
+    // the wait for whatever is still queued on the stream.
+    const auto tpJoinReturned = std::chrono::steady_clock::now();
+    if (phaseTimers) {
+      // Charge the index retrieval to the matcher, not to the gather that
+      // would otherwise wait for it.
+      stream.sync();
+    }
+    const auto tpGather = std::chrono::steady_clock::now();
+    if (phaseTimers) {
+      int64_t nullableKeys = 0;
+      int64_t keysWithNulls = 0;
+      for (auto k : leftKeyIndices_) {
+        nullableKeys += leftTableView.column(k).nullable() ? 1 : 0;
+        keysWithNulls += leftTableView.column(k).has_nulls() ? 1 : 0;
+      }
+      addRuntimeStat("probeKeyNullableCols", RuntimeCounter(nullableKeys));
+      addRuntimeStat("probeKeyColsWithNulls", RuntimeCounter(keysWithNulls));
+      addRuntimeStat(
+          "probeJoinCallHostNanos",
+          RuntimeCounter(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  tpJoinReturned - tpMatcher)
+                  .count(),
+              RuntimeCounter::Unit::kNanos));
+    }
+    SCOPE_EXIT {
+      // Every output path below ends with a stream sync.
+      if (phaseTimers) {
+        const auto tpDone = std::chrono::steady_clock::now();
+        auto nanos = [](auto a, auto b) {
+          return static_cast<int64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(b - a)
+                  .count());
+        };
+        addRuntimeStat(
+            "probeMatcherHostNanos",
+            RuntimeCounter(
+                nanos(tpMatcher, tpGather), RuntimeCounter::Unit::kNanos));
+        addRuntimeStat(
+            "probeGatherHostNanos",
+            RuntimeCounter(
+                nanos(tpGather, tpDone), RuntimeCounter::Unit::kNanos));
+      }
+    };
 
     auto leftIndicesCol = CudfJoinIndices::view(*leftJoinIndices);
     auto rightIndicesCol = CudfJoinIndices::view(*rightJoinIndices);
@@ -1710,6 +1816,11 @@ RowVectorPtr CudfHashJoinProbe::doGetOutput() {
       concatenateTables(std::move(cudfOutputTables), stream, get_output_mr());
   auto const size =
       outputType_->size() == 0 ? zeroColumnOutputRows : cudfOutput->num_rows();
+  // [Benchmark] Track output rows as operator runtime stat
+  if (CudfConfig::getInstance().benchmarkLogGatherTime) {
+    addRuntimeStat(
+        "cudfGatherOutputRows", RuntimeCounter(static_cast<int64_t>(size)));
+  }
   return makeJoinOutput(
       pool(), outputType_, size, std::move(cudfOutput), stream);
 }
