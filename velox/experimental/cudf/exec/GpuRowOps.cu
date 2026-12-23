@@ -328,8 +328,10 @@ __global__ void selective_gather_concat_kernel(
       ? nullptr
       : nulls.out_null_bytes + (int64_t)idx * nulls.out_null_stride;
 
-  // Gather selected probe fields
-  {
+  // Gather selected probe fields. A null map means this side contributes
+  // nothing to the output row (build-only output: RIGHT SEMI, and the
+  // unmatched rows of a RIGHT OUTER join).
+  if (probe_map != nullptr) {
     int32_t src_row_idx = probe_map[idx];
     const uint8_t* src_row =
         probe_src + (int64_t)src_row_idx * probe_row_width;
@@ -352,8 +354,9 @@ __global__ void selective_gather_concat_kernel(
     }
   }
 
-  // Gather selected build fields
-  {
+  // Gather selected build fields (null map: probe-only output, LEFT SEMI
+  // and ANTI).
+  if (build_map != nullptr) {
     int32_t src_row_idx = build_map[idx];
     const uint8_t* src_row =
         build_src + (int64_t)src_row_idx * build_row_width;
@@ -415,6 +418,35 @@ void sidecarToMask(
   int grid = (num_words + block - 1) / block;
   sidecar_to_mask_kernel<<<grid, block, 0, stream>>>(
       d_null_bytes, null_stride, field_idx, num_rows, d_mask_words);
+}
+
+// OR a per-row constant bit pattern into the null sidecar: marks a fixed set
+// of output fields NULL in every row (the probe-side fields of a RIGHT OUTER
+// join's unmatched build rows).
+__global__ void or_null_pattern_kernel(
+    uint8_t* __restrict__ null_bytes,
+    int32_t num_rows,
+    int32_t null_stride,
+    const uint8_t* __restrict__ pattern) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= num_rows) return;
+  uint8_t* nb = null_bytes + (int64_t)idx * null_stride;
+  for (int b = 0; b < null_stride; b++) {
+    nb[b] |= pattern[b];
+  }
+}
+
+void orNullPattern(
+    uint8_t* d_null_bytes,
+    int32_t num_rows,
+    int32_t null_stride,
+    const uint8_t* d_pattern,
+    cudaStream_t stream) {
+  if (num_rows == 0 || null_stride == 0) return;
+  int block = 256;
+  int grid = (num_rows + block - 1) / block;
+  or_null_pattern_kernel<<<grid, block, 0, stream>>>(
+      d_null_bytes, num_rows, null_stride, d_pattern);
 }
 
 void selectiveGatherAndConcat(

@@ -168,4 +168,67 @@ void rowTableProbeFill(
     int32_t* d_rightIdx,
     cudaStream_t stream);
 
+// ============================================================================
+// Non-inner join types (semi / anti / right semi / right outer), 2026-12-22.
+// They reuse the table, the key layout and the chain walk above; what
+// changes is what a match produces:
+//   LEFT SEMI / ANTI  : one 0/1 flag per PROBE row (walk stops at the first
+//                       match), then scan + compaction -> probe row ids;
+//   RIGHT SEMI        : one byte per BUILD row, set by every probe driver
+//                       (no pair list, no per-batch output);
+//   RIGHT OUTER       : the inner pair list, plus the same per-build-row
+//                       byte set from the pair list's build ids.
+// The build-row bytes are shared by all probe drivers; racing writers store
+// the same value (1), so no atomics are needed. After the last probe batch
+// the bytes are compacted into build row ids (matched rows for RIGHT SEMI,
+// unmatched rows for RIGHT OUTER).
+// ============================================================================
+
+/// d_flags[i] = 1 iff probe row i has a matching build row (emitOnMatch != 0)
+/// or has none (emitOnMatch == 0); 0 otherwise.
+void rowTableProbeExists(
+    const RowNativeHashTable& t,
+    const GpuFixedRowStore& probe,
+    const RowKeyLayout& probeKeys,
+    int32_t numProbeRows,
+    int32_t emitOnMatch,
+    int32_t* d_flags,
+    cudaStream_t stream);
+
+/// d_buildMatched[r] = 1 for every build row r that matches some probe row.
+void rowTableProbeMark(
+    const RowNativeHashTable& t,
+    const GpuFixedRowStore& probe,
+    const RowKeyLayout& probeKeys,
+    int32_t numProbeRows,
+    uint8_t* d_buildMatched,
+    cudaStream_t stream);
+
+/// d_flags[d_rows[j]] = 1 for j in [0, n).
+void rowTableMarkRows(
+    const int32_t* d_rows,
+    int32_t n,
+    uint8_t* d_flags,
+    cudaStream_t stream);
+
+/// d_sel[i] = ((d_flags[i] != 0) == (want != 0)) ? 1 : 0.
+void rowTableSelectFlags(
+    const uint8_t* d_flags,
+    int32_t n,
+    int32_t want,
+    int32_t* d_sel,
+    cudaStream_t stream);
+
+/// Compaction: d_out[d_offsets[i]] = i for every i with d_sel[i] != 0
+/// (d_offsets = exclusive scan of d_sel, see rowTableScanOffsets).
+void rowTableCompactIndices(
+    const int32_t* d_sel,
+    const int32_t* d_offsets,
+    int32_t n,
+    int32_t* d_out,
+    cudaStream_t stream);
+
+/// d_out[i] = i.
+void rowTableIota(int32_t* d_out, int32_t n, cudaStream_t stream);
+
 } // namespace facebook::velox::cudf_velox

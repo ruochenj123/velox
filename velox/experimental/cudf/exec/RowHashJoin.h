@@ -14,10 +14,28 @@
  *     RowHashJoinProbe (GPU: col→row transpose, extract keys, probe, row gather)
  *
  * Restrictions (benchmark-only):
- *   - Inner join only
- *   - No filter expressions
- *   - Fixed-width types only (no VARCHAR)
- *   - Composite (multi-column) join keys supported
+ *   - Join types: INNER, LEFT SEMI (filter), ANTI, RIGHT SEMI (filter) and
+ *     RIGHT OUTER; the non-inner types need the row-native hash table
+ *     (--row_table) and can be switched off with --row_join_types=false.
+ *     See rowJoinSupported().
+ *   - No filter expressions (no residual / non-equi join predicates)
+ *   - Fixed-width join keys, never NULL (the row pack and the transposes
+ *     reject NULL keys); composite (multi-column) keys supported
+ *
+ * Non-inner join types (2026-12-22) reuse the row layout, the hash table,
+ * the chain walk and the row gather; they differ in what a match produces
+ * and in which side's rows are emitted:
+ *
+ *   type         matcher output                 emitted rows
+ *   ----------   ----------------------------   ---------------------------
+ *   INNER        (probe id, build id) pairs     probe + build fields
+ *   LEFT SEMI    probe ids with >= 1 match      probe fields
+ *   ANTI         probe ids with no match        probe fields
+ *   RIGHT SEMI   one byte per build row         build fields of marked rows,
+ *                                               after the last probe batch
+ *   RIGHT OUTER  pairs + byte per build row     pairs per batch; unmarked
+ *                                               build rows with NULL probe
+ *                                               fields after the last batch
  */
 
 #pragma once
@@ -53,6 +71,18 @@ namespace facebook::velox::cudf_velox {
 
 class RowStoreVector; // RowStoreVector.h (included by the .cpp)
 
+/// True iff the row-native join implements `node`: no filter, and INNER, or
+/// (with the row-native hash table and --row_join_types) LEFT SEMI FILTER,
+/// ANTI, RIGHT SEMI FILTER or RIGHT. The single predicate behind the
+/// build/probe adapters and the bridge translator, which must agree.
+bool rowJoinSupported(const core::HashJoinNode& node);
+
+/// Join types whose OUTPUT rows come from the build side (RIGHT SEMI,
+/// RIGHT OUTER): the probe's rows do not flow through such a join.
+inline bool rowJoinEmitsBuildRows(core::JoinType t) {
+  return t == core::JoinType::kRight || t == core::JoinType::kRightSemiFilter;
+}
+
 // ============================================================================
 // Bridge: extends CudfHashJoinBridge to also carry row-store data
 // ============================================================================
@@ -61,7 +91,7 @@ class RowHashJoinBridge : public exec::JoinBridge {
  public:
   struct BuildData {
     // Row store on GPU (entire build table in row layout)
-    GpuFixedRowStore gpuRowStore;
+    GpuFixedRowStore gpuRowStore{};
     // Ownership of device memory
     rmm::device_buffer rowBuffer;
     rmm::device_buffer fieldsBuffer;
@@ -135,6 +165,14 @@ class RowHashJoinBridge : public exec::JoinBridge {
     // Out-of-line string heap of the build rows; gpuRowStore.chars points
     // into it.
     rmm::device_buffer charsBuffer;
+
+    // ---- RIGHT SEMI / RIGHT OUTER (2026-12-22) ----
+    // One byte per build row, zeroed at build time and set to 1 by the
+    // probe drivers for every build row that found a match. Shared by all
+    // probe drivers (each writes on its own stream; racing writers store
+    // the same value). Read once, by the last probe driver, after every
+    // driver has drained its stream. Empty for the other join types.
+    rmm::device_buffer buildMatched;
   };
 
   void setBuildData(std::shared_ptr<BuildData> data);
@@ -455,6 +493,43 @@ class RowHashJoinProbe : public CudfOperatorBase {
       cuda::stream_ref stream,
       std::unique_ptr<rmm::device_uvector<cudf::size_type>>& leftIndices,
       std::unique_ptr<rmm::device_uvector<cudf::size_type>>& rightIndices);
+
+  // ---- Non-inner join types (2026-12-22) ----
+  core::JoinType joinType_{core::JoinType::kInner};
+  // LEFT SEMI / ANTI: the output holds probe fields only.
+  bool probeOnlyOutput_ = false;
+  // RIGHT SEMI / RIGHT OUTER: matches are recorded per build row
+  // (BuildData::buildMatched) and build rows are emitted after the last
+  // probe batch by the last probe driver to arrive.
+  bool trackBuildMatches_ = false;
+  bool lastProbeDriver_ = false; // this driver runs the end-of-probe pass
+  bool finalPrepared_ = false;
+  bool finalDone_ = false;
+  // Build row ids of the end-of-probe pass and the emit cursor.
+  std::unique_ptr<rmm::device_uvector<cudf::size_type>> finalBuildIds_;
+  int64_t finalRows_ = 0;
+  int64_t finalPos_ = 0;
+  // RIGHT OUTER: sidecar bit pattern marking the probe-side output fields
+  // NULL (ORed into every unmatched build row).
+  rmm::device_buffer rightNullPattern_;
+  // Stream of this driver's last probe batch; drained before the driver
+  // reports to the end-of-probe barrier.
+  std::optional<cuda::stream_ref> lastStream_;
+
+  // LEFT SEMI / ANTI matcher: fills leftIndices with the ids of the probe
+  // rows that have (semi) / lack (anti) a match; returns their number.
+  int32_t rowTableProbeExistence(
+      const GpuFixedRowStore& probeStore,
+      const RowKeyLayout& probeKeys,
+      int32_t probeRows,
+      bool emitOnMatch,
+      cuda::stream_ref stream,
+      std::unique_ptr<rmm::device_uvector<cudf::size_type>>& leftIndices);
+  // Grows the count / offset / scan scratch of the row-table probe to n rows.
+  void ensureRowTableScratch(int32_t n, cuda::stream_ref stream);
+  // End-of-probe pass: compacts BuildData::buildMatched into finalBuildIds_
+  // (matched rows for RIGHT SEMI, unmatched rows for RIGHT OUTER).
+  void prepareFinalBuildRows(cuda::stream_ref stream);
 
   bool initialized_ = false;
   bool finished_ = false;

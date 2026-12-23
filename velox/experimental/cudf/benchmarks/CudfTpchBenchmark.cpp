@@ -99,6 +99,13 @@ DEFINE_bool(row_sort, false,
 DEFINE_bool(row_table, false,
     "Row-native chained matcher (RowNativeHashTable) instead of "
     "cudf::hash_join inside the row-wise join operators.");
+DEFINE_int32(row_join_final_chunk_rows, 0,
+    "Rows per output batch of the end-of-probe pass of a row-native right "
+    "semi / right outer join; 0 = as many as fit in 1 GiB (test knob).");
+DEFINE_bool(row_join_types, true,
+    "With --row_table: semi, anti, right semi and right outer joins without "
+    "a join filter also run in the row-native join. false = inner joins "
+    "only (the other types stay with the cuDF join).");
 DEFINE_bool(
     row_output_native,
     false,
@@ -338,6 +345,8 @@ void CudfTpchBenchmark::initialize() {
   cfg.benchmarkCpuColToRow = FLAGS_cpu_col_to_row;
   cfg.benchmarkBoundaryHybrid = FLAGS_boundary_hybrid;
   cfg.benchmarkRowTable = FLAGS_row_table;
+  cfg.benchmarkRowJoinTypes = FLAGS_row_join_types;
+  cfg.benchmarkRowJoinFinalChunkRows = FLAGS_row_join_final_chunk_rows;
   cfg.benchmarkRowSort = FLAGS_row_sort;
   cfg.benchmarkRowTablePackKeys = FLAGS_row_table_pack_keys;
   cfg.benchmarkKeepProjectOnCpu = FLAGS_keep_project_on_cpu;
@@ -363,6 +372,7 @@ void CudfTpchBenchmark::initialize() {
             << " gpu=" << FLAGS_gpu << " row_wise=" << cfg.benchmarkRowWiseGather
             << " cpu_col_to_row=" << cfg.benchmarkCpuColToRow
             << " row_table=" << cfg.benchmarkRowTable
+            << " row_join_types=" << cfg.benchmarkRowJoinTypes
             << " row_sort=" << cfg.benchmarkRowSort
             << " boundary_hybrid=" << cfg.benchmarkBoundaryHybrid
             << " deferral_adaptive=" << cfg.benchmarkDeferralAdaptive

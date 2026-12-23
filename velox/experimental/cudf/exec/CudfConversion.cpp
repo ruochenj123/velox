@@ -643,9 +643,12 @@ void CudfFromVelox::resolveRowPathOnce(bool rowWiseMode) {
         // iff the plan has a SINGLE hash join (its payload then materializes
         // once, at the query's CPU exit); with more joins the build payload
         // of an inner join would have to re-enter the device, so stay eager.
+        // Inner joins only (2026-12-22): the other row-join types either
+        // output no build columns (LEFT SEMI, ANTI) or emit build rows in
+        // the end-of-probe pass on the device (RIGHT SEMI, RIGHT OUTER).
         const auto& bcfg = CudfConfig::getInstance();
         if (!boundaryKeyNames_.empty() && bcfg.benchmarkBoundaryHybrid &&
-            bcfg.benchmarkBoundaryBuildDefer) {
+            bcfg.benchmarkBoundaryBuildDefer && adjJoin->isInnerJoin()) {
           int numJoins = 0;
           int numSorts = 0;
           std::function<void(const core::PlanNodePtr&)> countJoins =
@@ -794,6 +797,17 @@ void CudfFromVelox::resolveRowPathOnce(bool rowWiseMode) {
         const auto chain = collectChainKeyNames(planRoot, adjJoin->id());
         laterKeyNames_ = chain.later;
         endpointJoinId_ = chain.endpointJoinId;
+        if (chain.endsAtBuildOutputJoin &&
+            dynamic_cast<RowHashJoinProbe*>(next) != nullptr) {
+          // The chain runs into a join that emits BUILD rows (RIGHT SEMI,
+          // RIGHT OUTER): this probe's rows end there, so a row reference
+          // has nowhere to be resolved. Keep the pack eager.
+          if (deferralEligible_) {
+            addRuntimeStat("fromVeloxBuildOutputJoinEager", RuntimeCounter(1));
+          }
+          deferralEligible_ = false;
+          boundaryMode_ = 0;
+        }
         // Plan-time rule (2026-08-28): when the chain's TERMINAL probe exits
         // to the CPU, deferral is always right -- the survivors' payload is
         // gathered per batch from the retained host batch (cache/TLB-local)

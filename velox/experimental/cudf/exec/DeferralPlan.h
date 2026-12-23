@@ -39,6 +39,11 @@ struct ChainKeyNames {
   /// deferred payload materializes (or exits to the CPU), and the key under
   /// which DeferralStats accumulates the chain's survival ratio.
   std::string endpointJoinId;
+  /// True when the adjacent join or a join later in the chain emits BUILD
+  /// rows (RIGHT SEMI, RIGHT OUTER, FULL): the probe's rows end there, so no
+  /// row reference can be carried to a later materialization point. The
+  /// walk stops at that join and callers keep such a chain eager.
+  bool endsAtBuildOutputJoin{false};
 };
 
 namespace deferral_detail {
@@ -71,6 +76,11 @@ inline void appendKeys(
   for (const auto& k : join->rightKeys()) {
     out.push_back(k->name());
   }
+}
+
+inline bool emitsBuildRows(const core::HashJoinNode& join) {
+  return join.isRightJoin() || join.isRightSemiFilterJoin() ||
+      join.isRightSemiProjectJoin() || join.isFullJoin();
 }
 
 inline void appendSortKeys(
@@ -108,6 +118,10 @@ inline ChainKeyNames collectChainKeyNames(
   }
   deferral_detail::appendKeys(adjacent, out.adjacent);
   out.endpointJoinId = adjacent->id();
+  if (deferral_detail::emitsBuildRows(*adjacent)) {
+    out.endsAtBuildOutputJoin = true;
+    return out;
+  }
   // Walk ancestors nearest-first; the chain ends at the first non-join OR
   // the first BUILD-side edge (a build accumulates -- it is a
   // materialization point, so the chain's rows stop there and the
@@ -139,6 +153,11 @@ inline ChainKeyNames collectChainKeyNames(
     deferral_detail::appendKeys(join, out.later);
     out.endpointJoinId = join->id();
     out.chainLength++;
+    if (deferral_detail::emitsBuildRows(*join)) {
+      // The probe's rows end here (the join emits build rows).
+      out.endsAtBuildOutputJoin = true;
+      break;
+    }
   }
   return out;
 }

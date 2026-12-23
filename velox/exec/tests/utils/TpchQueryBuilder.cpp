@@ -56,6 +56,7 @@ DECLARE_bool(synth_payload_strings_first);
 DECLARE_bool(synth_join_agg);
 DECLARE_bool(synth_join_agg_sum);
 DECLARE_bool(synth_join_agg_q1);
+DECLARE_string(synth_join_type);
 DECLARE_bool(synth_build_sel_orderkey);
 DECLARE_int32(synth_wide_payload_cols);
 DECLARE_int32(synth_wide_sort_keys);
@@ -3936,7 +3937,9 @@ TpchPlan TpchQueryBuilder::getQ44PlanImpl(bool sortAfter) const {
             FLAGS_synth_probe_payload_cols,
             0,
             static_cast<int>(kLineitemPayload.size()));
-  const int buildSel = std::clamp(FLAGS_synth_build_sel, 1, 100);
+  // 0 = EMPTY build side (o_orderdate < 1992-01-01 keeps no order): the
+  // empty-build case of every join type.
+  const int buildSel = std::clamp(FLAGS_synth_build_sel, 0, 100);
   // Schema adaptivity: the "_enc" datasets keep the real strings under
   // "<col>_str" (and dictionary-encoded ints under "<col>"); plain TPC-H
   // parquet has the strings under "<col>". Use whichever exists.
@@ -3952,7 +3955,10 @@ TpchPlan TpchQueryBuilder::getQ44PlanImpl(bool sortAfter) const {
   // on SF100 (shipdate = orderdate + 1..121 days, so not linear in time):
   // 1% -> 0.98%, 3% -> 2.99%, 10% -> 9.93%, 30% -> 29.92%, 60% -> 59.97%
   // of lineitem rows (1%/3% added 2026-09-17 for the MSR 1/3/10/30/100 grid).
+  // 0 = EMPTY probe side (no lineitem ships before 1992-01-02): the probe
+  // drivers see no batch at all (end-of-probe pass of the right joins).
   static const std::map<int, std::string> kShipdateCut = {
+      {0, "1992-01-01"},
       {1, "1992-03-17"},
       {3, "1992-05-13"},
       {10, "1992-10-27"},
@@ -3960,7 +3966,7 @@ TpchPlan TpchQueryBuilder::getQ44PlanImpl(bool sortAfter) const {
       {60, "1996-02-13"}};
   VELOX_CHECK(
       probeSel == 100 || kShipdateCut.count(probeSel) > 0,
-      "--synth_probe_sel must be one of 1, 3, 10, 30, 60, 100 (got {})",
+      "--synth_probe_sel must be one of 0, 1, 3, 10, 30, 60, 100 (got {})",
       probeSel);
 
   // Projected (output) columns.
@@ -4079,7 +4085,32 @@ TpchPlan TpchQueryBuilder::getQ44PlanImpl(bool sortAfter) const {
   if (!FLAGS_synth_semijoin_bitmap.empty()) {
     q44.filter("bitmap_contains(l_orderkey)");
   }
-  q44.hashJoin({"l_orderkey"}, {"o_orderkey"}, orders, "", outputCols);
+  // --synth_join_type (2026-12-22): the same lineitem-orders join under the
+  // other join types. The output follows the type: probe (lineitem) columns
+  // for semi/anti, build (orders) columns for the right semi join, both
+  // sides for inner and right outer (unmatched orders get NULL lineitem
+  // columns).
+  core::JoinType synthJoinType = core::JoinType::kInner;
+  const std::string& jt = FLAGS_synth_join_type;
+  if (jt == "semi") {
+    synthJoinType = core::JoinType::kLeftSemiFilter;
+    outputCols = lineitemCols;
+  } else if (jt == "anti") {
+    synthJoinType = core::JoinType::kAnti;
+    outputCols = lineitemCols;
+  } else if (jt == "rsemi") {
+    synthJoinType = core::JoinType::kRightSemiFilter;
+    outputCols = ordersCols;
+  } else if (jt == "right") {
+    synthJoinType = core::JoinType::kRight;
+  } else {
+    VELOX_CHECK(
+        jt == "inner",
+        "--synth_join_type must be inner, semi, anti, rsemi or right (got {})",
+        jt);
+  }
+  q44.hashJoin(
+      {"l_orderkey"}, {"o_orderkey"}, orders, "", outputCols, synthJoinType);
   if (sortAfter) {
     // Q46: sort the join result on (l_orderkey, l_linenumber) -- the sort
     // consumes the probe's rows on the device and is the chain endpoint.
@@ -4135,13 +4166,14 @@ TpchPlan TpchQueryBuilder::getQ44PlanImpl(bool sortAfter) const {
 
   TpchPlan context;
   context.planName = fmt::format(
-      "{}_p{}_b{}_s{}_ps{}{}{}",
+      "{}_p{}_b{}_s{}_ps{}{}{}{}",
       sortAfter ? "q46_lo_sort" : "q44_lo",
       numProbePayload,
       numBuildPayload,
       buildSel,
       probeSel,
       stringsFirst ? "_sf" : "",
+      jt == "inner" ? "" : "_" + jt,
       FLAGS_synth_join_agg_q1
           ? "_q1agg"
           : (FLAGS_synth_join_agg_sum ? "_msr" : (FLAGS_synth_join_agg ? "_agg" : "")));

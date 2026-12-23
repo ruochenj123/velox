@@ -520,6 +520,19 @@ struct CudfConfig {
   /// Row layout and bytes are unchanged; falls back to the plain pack if the
   /// slot is not 32-byte aligned (stat fromVeloxPackNtUnaligned).
   bool benchmarkPackNt{false};
+
+  /// [Benchmark] (2026-12-22) Non-inner join types in the row-native join:
+  /// LEFT SEMI (filter), ANTI, RIGHT SEMI (filter) and RIGHT OUTER joins
+  /// without a join filter run as RowHashJoinBuild/Probe (they need
+  /// benchmarkRowTable). Off: only inner joins take the row path and the
+  /// other types stay with the cuDF join, as before 2026-12-22.
+  bool benchmarkRowJoinTypes{true};
+
+  /// [Benchmark] (2026-12-22) Rows per output batch of the end-of-probe pass
+  /// of a row-native RIGHT SEMI / RIGHT OUTER join (the build rows it
+  /// emits). 0 = as many rows as fit in 1 GiB of output rows. A small value
+  /// forces many batches (test knob).
+  int32_t benchmarkRowJoinFinalChunkRows{0};
 };
 
 } // namespace facebook::velox::cudf_velox

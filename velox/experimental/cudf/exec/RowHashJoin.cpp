@@ -1260,6 +1260,21 @@ void RowHashJoinBuild::doNoMoreInput() {
   bd.rowTableHeads = std::move(rowTableHeads);
   bd.rowTableNextFp = std::move(rowTableNextFp);
   bd.rowTablePackedKeys = std::move(rowTablePackedKeys);
+  if (joinNode_->joinType() != core::JoinType::kInner) {
+    VELOX_CHECK(
+        hasRowTable && !boundaryBuild && !buildDeferredV2,
+        "row join: a {} join needs the row-native table and an eager build",
+        core::JoinTypeName::toName(joinNode_->joinType()));
+  }
+  if (rowJoinEmitsBuildRows(joinNode_->joinType())) {
+    // One byte per build row for the probe drivers to mark matches in.
+    // Zeroed and drained here: the probes write it on their own streams.
+    bd.buildMatched = rmm::device_buffer(
+        static_cast<size_t>(std::max<int64_t>(numRows, 1)), stream);
+    cudaMemsetAsync(
+        bd.buildMatched.data(), 0, bd.buildMatched.size(), stream.get());
+    stream.sync();
+  }
 
   auto joinBridge = operatorCtx_->task()->getCustomJoinBridge(
       operatorCtx_->driverCtx()->splitGroupId, planNodeId());
@@ -1285,6 +1300,47 @@ bool RowHashJoinBuild::isFinished() {
 // RowHashJoinProbe
 // ============================================================================
 
+bool rowJoinSupported(const core::HashJoinNode& node) {
+  if (node.filter() != nullptr) {
+    return false;
+  }
+  const auto type = node.joinType();
+  if (type == core::JoinType::kInner) {
+    return true;
+  }
+  const auto& cfg = CudfConfig::getInstance();
+  if (!cfg.benchmarkRowTable || !cfg.benchmarkRowJoinTypes) {
+    return false;
+  }
+  if (type != core::JoinType::kLeftSemiFilter &&
+      type != core::JoinType::kAnti &&
+      type != core::JoinType::kRightSemiFilter &&
+      type != core::JoinType::kRight) {
+    return false;
+  }
+  // The non-inner types run on the row-native table only: integer keys of 4
+  // or 8 bytes, at most kRowTableMaxKeys of them. Anything else stays with
+  // the cuDF join, which handled these joins before.
+  if (node.leftKeys().size() > static_cast<size_t>(kRowTableMaxKeys)) {
+    return false;
+  }
+  auto fixedIntKey = [](const core::FieldAccessTypedExprPtr& key) {
+    const auto kind = key->type()->kind();
+    return kind == TypeKind::INTEGER || kind == TypeKind::BIGINT;
+  };
+  for (const auto& key : node.leftKeys()) {
+    if (!fixedIntKey(key)) {
+      return false;
+    }
+  }
+  for (const auto& key : node.rightKeys()) {
+    if (!fixedIntKey(key)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 RowHashJoinProbe::RowHashJoinProbe(
     int32_t operatorId,
     exec::DriverCtx* driverCtx,
@@ -1300,6 +1356,10 @@ RowHashJoinProbe::RowHashJoinProbe(
           std::nullopt,
           joinNode),
       joinNode_(joinNode) {
+  joinType_ = joinNode_->joinType();
+  probeOnlyOutput_ = joinType_ == core::JoinType::kLeftSemiFilter ||
+      joinType_ == core::JoinType::kAnti;
+  trackBuildMatches_ = rowJoinEmitsBuildRows(joinType_);
   // Resolve key column indices
   auto leftType = joinNode_->sources()[0]->outputType();
   auto leftKeys = joinNode_->leftKeys();
@@ -1334,6 +1394,12 @@ bool RowHashJoinProbe::needsInput() const {
 
 exec::BlockingReason RowHashJoinProbe::isBlocked(ContinueFuture* future) {
   if (buildData_) {
+    if (future_.valid()) {
+      // RIGHT SEMI / RIGHT OUTER: wait at the end-of-probe barrier until
+      // the last probe driver has arrived (doNoMoreInput).
+      *future = std::move(future_);
+      return exec::BlockingReason::kWaitForJoinProbe;
+    }
     return exec::BlockingReason::kNotBlocked;
   }
 
@@ -1356,11 +1422,21 @@ void RowHashJoinProbe::doAddInput(RowVectorPtr input) {
 }
 
 RowVectorPtr RowHashJoinProbe::doGetOutput() {
+  // End-of-probe pass (RIGHT SEMI / RIGHT OUTER): with no input left, the
+  // last probe driver emits the selected build rows. It runs through the
+  // same layout, gather and emit code as a probe batch, with no probe side.
+  bool finalPass = false;
   if (!input_) {
     if (noMoreInput_) {
-      finished_ = true;
+      if (trackBuildMatches_ && lastProbeDriver_ && !finalDone_) {
+        finalPass = true;
+      } else {
+        finished_ = true;
+      }
     }
-    return nullptr;
+    if (!finalPass) {
+      return nullptr;
+    }
   }
 
   // Host-side phase timers (2026-10-05: always emitted -- CPU timestamps only, no extra syncs; before, only under
@@ -1384,15 +1460,18 @@ RowVectorPtr RowHashJoinProbe::doGetOutput() {
   };
   if (logTimeline && driverId == 0) {
     printf("OPTRACE %lld d0 p%d RowJoinProbe start %lld\n",
-           (long long)timeNow(), pipelineId, (long long)input_->size());
+           (long long)timeNow(), pipelineId,
+           (long long)(input_ ? input_->size() : 0));
   }
 
   VELOX_CHECK_NOT_NULL(buildData_);
   auto& bd = *buildData_;
 
-  if (bd.numRows == 0) {
-    // Empty build: inner join yields nothing. Consume the batch.
+  if (bd.numRows == 0 && joinType_ != core::JoinType::kAnti) {
+    // Empty build: inner, semi and right joins yield nothing. Consume the
+    // batch. (ANTI keeps every probe row and takes the regular path.)
     input_.reset();
+    finalDone_ = true;
     finished_ = noMoreInput_;
     return nullptr;
   }
@@ -1401,7 +1480,10 @@ RowVectorPtr RowHashJoinProbe::doGetOutput() {
   // Keys-only input + host-retained payload: GPU does keys-in / id-pairs-out
   // only; the output RowVector is materialized on the CPU. See
   // boundaryProbe() for the full flow.
-  if (bd.boundaryHybrid) {
+  if (bd.boundaryHybrid && bd.numRows > 0) {
+    VELOX_CHECK(
+        joinType_ == core::JoinType::kInner,
+        "boundary-hybrid probe: inner joins only");
     auto boundaryInput = std::dynamic_pointer_cast<RowStoreVector>(input_);
     VELOX_CHECK(
         boundaryInput != nullptr && boundaryInput->boundaryKeysOnly(),
@@ -1425,10 +1507,36 @@ RowVectorPtr RowHashJoinProbe::doGetOutput() {
   // Dual-path: detect RowStoreVector (pre-transposed) vs CudfVector (needs transpose)
   cuda::stream_ref stream{cuda::stream_ref{cudaStream_t{}}};
   int32_t probeRows = 0;
-  GpuFixedRowStore probeGpuStore;
+  GpuFixedRowStore probeGpuStore{};
 
   auto rowStoreInput = std::dynamic_pointer_cast<RowStoreVector>(input_);
-  if (rowStoreInput) {
+  if (finalPass) {
+    // ---- End-of-probe pass: no probe batch ----
+    stream = lastStream_.has_value() ? *lastStream_ : acquireDedicatedStream();
+    if (!initialized_ && joinType_ == core::JoinType::kRight) {
+      // This driver never saw a probe batch, but the output layout below
+      // still needs the probe fields' widths (they are emitted as NULL):
+      // derive them from the probe type.
+      auto probeType = joinNode_->sources()[0]->outputType();
+      int32_t off = 0;
+      for (int i = 0; i < probeType->size(); i++) {
+        FieldDesc fd;
+        const auto cid = veloxToCudfDataType(probeType->childAt(i)).id();
+        if (cid == cudf::type_id::STRING) {
+          off = alignUp(off, 8);
+          fd.byte_width = kRowStrSlotBytes;
+          fd.kind = kFieldString;
+        } else {
+          fd.byte_width = cudfTypeWidth(cid);
+          fd.kind = kFieldFixed;
+        }
+        fd.offset = off;
+        off += fd.byte_width;
+        probeFields_.push_back(fd);
+      }
+      probeRowWidth_ = (off + 7) & ~7;
+    }
+  } else if (rowStoreInput) {
     // ---- Path A: RowStoreVector (already row-layout on GPU) ----
     stream = rowStoreInput->stream();
     probeRows = rowStoreInput->size();
@@ -1475,6 +1583,17 @@ RowVectorPtr RowHashJoinProbe::doGetOutput() {
     // Per-batch provenance (each emitted pack batch has its own store).
     probeProvStore_ = rowStoreInput->provenanceStore();
     probeRowIdField_ = rowStoreInput->rowIdField();
+    if (trackBuildMatches_) {
+      // The probe's rows end at a RIGHT SEMI / RIGHT OUTER join: no row
+      // reference is carried past it. A RIGHT OUTER join also outputs probe
+      // columns, so its input must be fully materialized (the row pack
+      // never defers in front of these joins).
+      VELOX_CHECK(
+          joinType_ != core::JoinType::kRight || probeProvStore_ == nullptr,
+          "row join: RIGHT OUTER cannot take a deferred probe input");
+      probeProvStore_.reset();
+      probeRowIdField_ = -1;
+    }
 
     // Upload fields descriptor if not done
     if (!fieldsUploaded_) {
@@ -1585,9 +1704,10 @@ RowVectorPtr RowHashJoinProbe::doGetOutput() {
         if (ops[i] == this) {
           if (dynamic_cast<RowHashJoinProbe*>(ops[i + 1]) != nullptr ||
               dynamic_cast<RowOrderBy*>(ops[i + 1]) != nullptr ||
-              rowSortConsumesGather(
-                  ops[i + 1],
-                  operatorCtx_->task()->planFragment().planNode)) {
+              (joinType_ == core::JoinType::kInner &&
+               rowSortConsumesGather(
+                   ops[i + 1],
+                   operatorCtx_->task()->planFragment().planNode))) {
             // next op is a row-join or a row SORT (directly, or behind a
             // gather LocalPartition that passes rows through) -> keep the
             // row layout; the sort is then the chain endpoint (sort-after-
@@ -1623,9 +1743,21 @@ RowVectorPtr RowHashJoinProbe::doGetOutput() {
         }
       }
     }
+    if (joinType_ == core::JoinType::kRight && emitColumnar_ == 0) {
+      // A RIGHT OUTER join creates NULLs (the probe fields of unmatched
+      // build rows). Row consumers do not take NULL keys, so the output
+      // leaves as cuDF columns with validity masks.
+      emitColumnar_ = 1;
+      matRows_ = false;
+    }
     addRuntimeStat(
         "rowJoinEmitColumnar",
         RuntimeCounter(static_cast<int64_t>(emitColumnar_)));
+    if (joinType_ != core::JoinType::kInner) {
+      addRuntimeStat(
+          "rowJoinNonInnerType",
+          RuntimeCounter(static_cast<int64_t>(joinType_)));
+    }
   }
 
   if (!outputLayoutComputed_) {
@@ -1820,6 +1952,17 @@ RowVectorPtr RowHashJoinProbe::doGetOutput() {
       buildGatherDstFieldBuffer_ = rmm::device_buffer(
           bDstField.data(), bDstField.size() * sizeof(int32_t), stream);
     }
+    if (joinType_ == core::JoinType::kRight) {
+      // Sidecar bits of the probe-side output fields: ORed into every
+      // unmatched build row of the end-of-probe pass.
+      std::vector<uint8_t> pattern(
+          (static_cast<size_t>(outputType_->size()) + 7) / 8, 0);
+      for (const auto df : pDstField) {
+        pattern[df >> 3] |= static_cast<uint8_t>(1u << (df & 7));
+      }
+      rightNullPattern_ =
+          rmm::device_buffer(pattern.data(), pattern.size(), stream);
+    }
 
     addRuntimeStat("outputGatherProbeFields",
         RuntimeCounter(static_cast<int64_t>(probeGatherMappings_.size())));
@@ -1840,8 +1983,19 @@ RowVectorPtr RowHashJoinProbe::doGetOutput() {
   // Key k lives at probeFields_[leftKeyIndices_[k]] in the full row layout.
   std::vector<FieldDesc> matcherKeyDescs;
   matcherKeyDescs.reserve(leftKeyIndices_.size());
-  for (auto ki : leftKeyIndices_) {
-    matcherKeyDescs.push_back(probeFields_[ki]);
+  if (!finalPass) {
+    for (auto ki : leftKeyIndices_) {
+      matcherKeyDescs.push_back(probeFields_[ki]);
+    }
+    if (trackBuildMatches_ && lastStream_.has_value() &&
+        lastStream_->get() != stream.get()) {
+      // A cuDF input may arrive on a different (pooled) stream per batch.
+      // The marking kernels of the earlier batches are queued on the old
+      // stream: drain it before it goes out of sight, so that the barrier in
+      // doNoMoreInput() only has the last stream left to drain.
+      lastStream_->sync();
+    }
+    lastStream_ = stream;
   }
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> leftIndices;
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> rightIndices;
@@ -1868,11 +2022,87 @@ RowVectorPtr RowHashJoinProbe::doGetOutput() {
     matcherStream = buildStream_.value();
     linkStreams(stream, matcherStream); // build stream waits for probe input
   }
-  int32_t numMatches = runMatcher(
-      probeGpuStore, matcherKeyDescs, probeRows, matcherStream,
-      leftIndices, rightIndices);
-  if (sharedProbe) {
-    linkStreams(matcherStream, stream); // probe stream waits for the join
+  int32_t numMatches = 0;
+  // Row ids the gather reads from each side. A null list means the side
+  // contributes no fields to the output rows.
+  const int32_t* probeIds = nullptr;
+  const int32_t* buildIds = nullptr;
+  if (finalPass) {
+    // End-of-probe pass: the next chunk of the selected build rows (matched
+    // rows for RIGHT SEMI, unmatched rows for RIGHT OUTER), at most ~1 GiB
+    // of output rows per call.
+    if (!finalPrepared_) {
+      prepareFinalBuildRows(stream);
+    }
+    const int32_t cfgChunk =
+        CudfConfig::getInstance().benchmarkRowJoinFinalChunkRows;
+    const int64_t maxChunk = cfgChunk > 0
+        ? cfgChunk
+        : std::max<int64_t>(
+              1, (int64_t{1} << 30) / std::max<int32_t>(outputRowWidth_, 1));
+    numMatches = static_cast<int32_t>(
+        std::min<int64_t>(finalRows_ - finalPos_, maxChunk));
+    if (numMatches > 0) {
+      buildIds =
+          reinterpret_cast<const int32_t*>(finalBuildIds_->data()) + finalPos_;
+    }
+    finalPos_ += numMatches;
+    finalDone_ = finalPos_ >= finalRows_;
+  } else if (joinType_ == core::JoinType::kInner ||
+             joinType_ == core::JoinType::kRight) {
+    numMatches = runMatcher(
+        probeGpuStore, matcherKeyDescs, probeRows, matcherStream,
+        leftIndices, rightIndices);
+    if (sharedProbe) {
+      linkStreams(matcherStream, stream); // probe stream waits for the join
+    }
+    if (numMatches > 0) {
+      probeIds = reinterpret_cast<const int32_t*>(leftIndices->data());
+      buildIds = reinterpret_cast<const int32_t*>(rightIndices->data());
+      if (trackBuildMatches_) {
+        // RIGHT OUTER: remember which build rows matched.
+        rowTableMarkRows(
+            buildIds,
+            numMatches,
+            static_cast<uint8_t*>(bd.buildMatched.data()),
+            stream.get());
+      }
+    }
+  } else {
+    // LEFT SEMI / ANTI / RIGHT SEMI: row-native table only, keys read from
+    // the probe rows in place.
+    RowKeyLayout pk{};
+    pk.numKeys = static_cast<int32_t>(matcherKeyDescs.size());
+    for (int k = 0; k < pk.numKeys; k++) {
+      pk.offset[k] = matcherKeyDescs[k].offset;
+      pk.width[k] = matcherKeyDescs[k].byte_width;
+    }
+    if (probeOnlyOutput_) {
+      numMatches = rowTableProbeExistence(
+          probeGpuStore,
+          pk,
+          probeRows,
+          joinType_ == core::JoinType::kLeftSemiFilter,
+          stream,
+          leftIndices);
+      if (numMatches > 0) {
+        probeIds = reinterpret_cast<const int32_t*>(leftIndices->data());
+      }
+    } else {
+      // RIGHT SEMI: mark the matching build rows; nothing is emitted per
+      // batch (no pair list, no gather).
+      VELOX_CHECK(bd.hasRowTable, "row join: right semi needs the row table");
+      rowTableProbeMark(
+          bd.rowTable,
+          probeGpuStore,
+          pk,
+          probeRows,
+          static_cast<uint8_t*>(bd.buildMatched.data()),
+          stream.get());
+    }
+    if (CudfConfig::getInstance().benchmarkPhaseTimers) {
+      stream.sync(); // --phase_timers: close the matcher phase
+    }
   }
   const auto tpGather = std::chrono::steady_clock::now();
 
@@ -1881,7 +2111,7 @@ RowVectorPtr RowHashJoinProbe::doGetOutput() {
   // resolved as the chain endpoint (DeferralPlan probe-side walk). A CPU
   // exit reports 0: with direct host emission, deferring is always right.
   // Recorded before the numMatches==0 early-return so empty batches count.
-  if (emitColumnar_ == 1 || nextIsBuild_) {
+  if (!trackBuildMatches_ && (emitColumnar_ == 1 || nextIsBuild_)) {
     DeferralStats::instance().recordSurvived(
         joinNode_->id(), hostExit_ ? 0 : numMatches);
   }
@@ -1910,8 +2140,17 @@ RowVectorPtr RowHashJoinProbe::doGetOutput() {
 
     // Null sidecar for the output (2026-08-17): needed iff either input
     // store carries one. Zeroed each batch; the gather ORs source bits in.
+    // RIGHT OUTER, end-of-probe pass: the rows are unmatched build rows;
+    // their probe fields are NULL (zeroed slots + sidecar bits).
+    const bool nullProbeSide =
+        finalPass && joinType_ == core::JoinType::kRight;
+    if (nullProbeSide) {
+      cudaMemsetAsync(
+          probeGatherBuffer_.data(), 0, neededOutput, stream.get());
+    }
     uint8_t* outNullBytes = nullptr;
-    if (probeGpuStore.null_stride > 0 || bd.gpuRowStore.null_stride > 0) {
+    if (probeGpuStore.null_stride > 0 || bd.gpuRowStore.null_stride > 0 ||
+        nullProbeSide) {
       outputNullStride_ =
           (static_cast<int32_t>(outputType_->size()) + 7) / 8;
       const int64_t nb =
@@ -1927,13 +2166,17 @@ RowVectorPtr RowHashJoinProbe::doGetOutput() {
 
     selectiveGatherAndConcat(
         probeGpuStore,
-        reinterpret_cast<const int32_t*>(leftIndices->data()),
+        probeIds,
         static_cast<const FieldMapping*>(probeGatherMappingsBuffer_.data()),
-        static_cast<int32_t>(probeGatherMappings_.size()),
+        probeIds != nullptr
+            ? static_cast<int32_t>(probeGatherMappings_.size())
+            : 0,
         bd.gpuRowStore,
-        reinterpret_cast<const int32_t*>(rightIndices->data()),
+        buildIds,
         static_cast<const FieldMapping*>(buildGatherMappingsBuffer_.data()),
-        static_cast<int32_t>(buildGatherMappings_.size()),
+        buildIds != nullptr
+            ? static_cast<int32_t>(buildGatherMappings_.size())
+            : 0,
         numMatches,
         outputRowWidth_,
         static_cast<uint8_t*>(probeGatherBuffer_.data()),
@@ -1944,6 +2187,14 @@ RowVectorPtr RowHashJoinProbe::doGetOutput() {
         static_cast<const int32_t*>(buildGatherDstFieldBuffer_.data()),
         outNullBytes,
         outputNullStride_);
+    if (nullProbeSide) {
+      orNullPattern(
+          outNullBytes,
+          numMatches,
+          outputNullStride_,
+          static_cast<const uint8_t*>(rightNullPattern_.data()),
+          stream.get());
+    }
 
     // ---- Out-of-line string compaction ----
     // Size pass + scan gives each output row its heap base (one sync for
@@ -2030,7 +2281,10 @@ RowVectorPtr RowHashJoinProbe::doGetOutput() {
   // Release input
   rowStoreInput.reset();
   input_.reset();
-  finished_ = noMoreInput_;
+  // RIGHT SEMI / RIGHT OUTER finish only after the end-of-probe pass (the
+  // last probe driver) or at the barrier (the other drivers; see the entry
+  // of this function).
+  finished_ = finalPass ? finalDone_ : (noMoreInput_ && !trackBuildMatches_);
 
   const auto tpOutput = std::chrono::steady_clock::now();
   struct PhaseReport {
@@ -3491,6 +3745,155 @@ RowVectorPtr RowHashJoinProbe::makeColumnarOutput(
 
 void RowHashJoinProbe::doNoMoreInput() {
   Operator::noMoreInput();
+  if (!trackBuildMatches_) {
+    return;
+  }
+  // RIGHT SEMI / RIGHT OUTER: the build rows are emitted once, after every
+  // probe driver has marked its matches. Drain this driver's stream first
+  // (its marking kernels may still be queued), then report to the barrier;
+  // the driver that arrives last runs the end-of-probe pass in doGetOutput.
+  if (lastStream_.has_value()) {
+    lastStream_->sync();
+  }
+  std::vector<ContinuePromise> promises;
+  std::vector<std::shared_ptr<exec::Operator>> peers;
+  if (!operatorCtx_->allPeersArrived(&future_, promises, peers)) {
+    return;
+  }
+  lastProbeDriver_ = true;
+  peers.clear();
+  for (auto& promise : promises) {
+    promise.setValue();
+  }
+}
+
+// LEFT SEMI / ANTI matcher: one existence flag per probe row (the chain walk
+// stops at the first match), exclusive scan, compaction into probe row ids.
+// Same shape as the inner probe's count + scan + fill, with a 0/1 count and
+// no build ids. One stream sync, to read the number of selected rows.
+int32_t RowHashJoinProbe::rowTableProbeExistence(
+    const GpuFixedRowStore& probeStore,
+    const RowKeyLayout& probeKeys,
+    int32_t probeRows,
+    bool emitOnMatch,
+    cuda::stream_ref stream,
+    std::unique_ptr<rmm::device_uvector<cudf::size_type>>& leftIndices) {
+  auto& bd = *buildData_;
+  if (probeRows == 0) {
+    return 0;
+  }
+  if (bd.numRows == 0) {
+    // Empty build: no probe row has a match. SEMI never gets here (handled
+    // by the caller); ANTI keeps every probe row.
+    VELOX_CHECK(!emitOnMatch);
+    leftIndices = std::make_unique<rmm::device_uvector<cudf::size_type>>(
+        probeRows, stream, get_temp_mr());
+    rowTableIota(leftIndices->data(), probeRows, stream.get());
+    return probeRows;
+  }
+  VELOX_CHECK(
+      bd.hasRowTable, "row join: semi/anti need the row-native hash table");
+  ensureRowTableScratch(probeRows, stream);
+  auto* flags = static_cast<int32_t*>(rowTableCounts_.data());
+  auto* offsets = static_cast<int32_t*>(rowTableOffsets_.data());
+  auto* total = static_cast<int32_t*>(rowTableTotal_.data());
+  rowTableProbeExists(
+      bd.rowTable,
+      probeStore,
+      probeKeys,
+      probeRows,
+      emitOnMatch ? 1 : 0,
+      flags,
+      stream.get());
+  rowTableScanOffsets(
+      flags,
+      offsets,
+      probeRows,
+      rowTableScanTemp_.data(),
+      rowTableScanTempBytes_,
+      total,
+      stream.get());
+  int32_t numSelected = 0;
+  cudaMemcpyAsync(
+      &numSelected, total, sizeof(int32_t), cudaMemcpyDeviceToHost,
+      stream.get());
+  stream.sync();
+  if (numSelected > 0) {
+    leftIndices = std::make_unique<rmm::device_uvector<cudf::size_type>>(
+        numSelected, stream, get_temp_mr());
+    rowTableCompactIndices(
+        flags, offsets, probeRows, leftIndices->data(), stream.get());
+  }
+  return numSelected;
+}
+
+void RowHashJoinProbe::ensureRowTableScratch(
+    int32_t n,
+    cuda::stream_ref stream) {
+  if (n > rowTableProbeCapacity_) {
+    rowTableProbeCapacity_ = n;
+    rowTableCounts_ = rmm::device_buffer((size_t)n * sizeof(int32_t), stream);
+    rowTableOffsets_ = rmm::device_buffer((size_t)n * sizeof(int32_t), stream);
+    const size_t tb = rowTableScanTempBytes(n);
+    if (tb > rowTableScanTempBytes_) {
+      rowTableScanTempBytes_ = tb;
+      rowTableScanTemp_ = rmm::device_buffer(tb, stream);
+    }
+  }
+  if (rowTableTotal_.size() == 0) {
+    rowTableTotal_ = rmm::device_buffer(sizeof(int32_t), stream);
+  }
+}
+
+// End-of-probe pass of RIGHT SEMI / RIGHT OUTER. Every probe driver has
+// drained its stream (doNoMoreInput), so BuildData::buildMatched is final.
+// Select the build rows to emit -- marked rows for RIGHT SEMI, unmarked rows
+// for RIGHT OUTER -- and compact their ids (select + scan + compaction, the
+// same primitives as the semi/anti matcher, over build rows).
+void RowHashJoinProbe::prepareFinalBuildRows(cuda::stream_ref stream) {
+  auto& bd = *buildData_;
+  finalPrepared_ = true;
+  finalRows_ = 0;
+  finalPos_ = 0;
+  const auto n = static_cast<int32_t>(bd.numRows);
+  if (n == 0) {
+    return;
+  }
+  VELOX_CHECK_EQ(
+      bd.buildMatched.size(),
+      static_cast<size_t>(n),
+      "row join: build published no match bytes");
+  ensureRowTableScratch(n, stream);
+  auto* sel = static_cast<int32_t*>(rowTableCounts_.data());
+  auto* offsets = static_cast<int32_t*>(rowTableOffsets_.data());
+  auto* total = static_cast<int32_t*>(rowTableTotal_.data());
+  rowTableSelectFlags(
+      static_cast<const uint8_t*>(bd.buildMatched.data()),
+      n,
+      joinType_ == core::JoinType::kRightSemiFilter ? 1 : 0,
+      sel,
+      stream.get());
+  rowTableScanOffsets(
+      sel,
+      offsets,
+      n,
+      rowTableScanTemp_.data(),
+      rowTableScanTempBytes_,
+      total,
+      stream.get());
+  int32_t numSelected = 0;
+  cudaMemcpyAsync(
+      &numSelected, total, sizeof(int32_t), cudaMemcpyDeviceToHost,
+      stream.get());
+  stream.sync();
+  if (numSelected > 0) {
+    finalBuildIds_ = std::make_unique<rmm::device_uvector<cudf::size_type>>(
+        numSelected, stream, get_temp_mr());
+    rowTableCompactIndices(
+        sel, offsets, n, finalBuildIds_->data(), stream.get());
+  }
+  finalRows_ = numSelected;
+  addRuntimeStat("rowJoinFinalBuildRows", RuntimeCounter(numSelected));
 }
 
 bool RowHashJoinProbe::isFinished() {
@@ -4026,8 +4429,7 @@ RowHashJoinBridgeTranslator::toJoinBridge(const core::PlanNodePtr& node) {
   // Only claim join nodes the row path implements (mirrors the adapter
   // predicate in OperatorAdapters.cpp); others fall through to the next
   // registered translator (CudfHashJoinBridgeTranslator) -- 2026-08-21.
-  if (joinNode && joinNode->joinType() == core::JoinType::kInner &&
-      !joinNode->filter()) {
+  if (joinNode && rowJoinSupported(*joinNode)) {
     return std::make_unique<RowHashJoinBridge>();
   }
   return nullptr;

@@ -182,6 +182,13 @@ DEFINE_bool(
     false,
     "Q44: TPC-H Q1's aggregation (group by l_returnflag, l_linestatus; sum/avg over "
     "l_quantity, l_extendedprice, l_discount, l_tax) over the lineitem-orders join.");
+DEFINE_string(
+    synth_join_type,
+    "inner",
+    "Q44: join type of the lineitem-orders join: inner, semi (left semi), "
+    "anti, rsemi (right semi) or right (right outer). The output follows the "
+    "type: lineitem columns for semi/anti, orders columns for rsemi, both "
+    "sides otherwise.");
 DEFINE_int32(
     synth_join_keys,
     4,

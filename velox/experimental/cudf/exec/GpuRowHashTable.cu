@@ -261,6 +261,137 @@ __global__ void probeChainedKernel(
   }
 }
 
+// ============================================================================
+// Non-inner join types: the same chain walk, with a caller-supplied action
+// per verified match. onMatch(buildRow) returns false to stop the walk.
+// ============================================================================
+template <typename F>
+__device__ __forceinline__ void walkMatches(
+    const RowNativeHashTable& t,
+    const uint64_t* key,
+    uint64_t h,
+    F&& onMatch) {
+  const int32_t slot =
+      static_cast<int32_t>(static_cast<uint32_t>(h) & (t.capacity - 1));
+  const uint32_t fp = chainFingerprint(t.pack, key, h);
+  int32_t r = __ldg(t.heads + slot);
+  while (r >= 0) {
+    const uint64_t nf = __ldg(t.nextFp + r);
+    if (static_cast<uint32_t>(nf >> 32) == fp) {
+      bool match;
+      if (t.pack.enabled) {
+        match = t.pack.exactFp || __ldg(t.packedKeys + r) == key[0];
+      } else {
+        const uint8_t* brow =
+            t.buildStore.row_buffer + (int64_t)r * t.buildStore.row_width;
+        match = keyEqualsBuildRow(key, brow, t.keys);
+      }
+      if (match && !onMatch(r)) {
+        return;
+      }
+    }
+    const uint32_t nxt = static_cast<uint32_t>(nf);
+    r = (nxt == RowNativeHashTable::kChainEnd) ? RowNativeHashTable::kEmpty
+                                               : static_cast<int32_t>(nxt);
+  }
+}
+
+// LEFT SEMI / ANTI: one flag per probe row; the walk stops at the first match.
+__global__ void probeExistsKernel(
+    RowNativeHashTable t,
+    const uint8_t* __restrict__ probe_buffer,
+    int32_t probe_row_width,
+    RowKeyLayout probeKeys,
+    int32_t num_probe_rows,
+    int32_t emitOnMatch,
+    int32_t* __restrict__ flags) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= num_probe_rows) {
+    return;
+  }
+  const uint8_t* prow = probe_buffer + (int64_t)i * probe_row_width;
+  uint64_t key[kRowTableMaxKeys];
+  int32_t numWords;
+  bool found = false;
+  // A key outside the build side's packed range cannot match any build row.
+  if (loadEffectiveKey(prow, probeKeys, t.pack, key, numWords)) {
+    const uint64_t h = hashKey64(key, numWords);
+    walkMatches(t, key, h, [&found](int32_t) {
+      found = true;
+      return false;
+    });
+  }
+  flags[i] = (found == (emitOnMatch != 0)) ? 1 : 0;
+}
+
+// RIGHT SEMI: mark every matching build row. All duplicates of the key are
+// marked, so the walk runs to the end of the chain. The read before the
+// write keeps repeated matches of one build row from re-dirtying its line.
+__global__ void probeMarkKernel(
+    RowNativeHashTable t,
+    const uint8_t* __restrict__ probe_buffer,
+    int32_t probe_row_width,
+    RowKeyLayout probeKeys,
+    int32_t num_probe_rows,
+    uint8_t* buildMatched) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= num_probe_rows) {
+    return;
+  }
+  const uint8_t* prow = probe_buffer + (int64_t)i * probe_row_width;
+  uint64_t key[kRowTableMaxKeys];
+  int32_t numWords;
+  if (!loadEffectiveKey(prow, probeKeys, t.pack, key, numWords)) {
+    return;
+  }
+  const uint64_t h = hashKey64(key, numWords);
+  walkMatches(t, key, h, [buildMatched](int32_t r) {
+    if (buildMatched[r] == 0) {
+      buildMatched[r] = 1;
+    }
+    return true;
+  });
+}
+
+__global__ void markRowsKernel(
+    const int32_t* __restrict__ rows,
+    int32_t n,
+    uint8_t* flags) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    flags[rows[i]] = 1;
+  }
+}
+
+__global__ void selectFlagsKernel(
+    const uint8_t* __restrict__ flags,
+    int32_t n,
+    int32_t want,
+    int32_t* __restrict__ sel) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    sel[i] = ((flags[i] != 0) == (want != 0)) ? 1 : 0;
+  }
+}
+
+__global__ void compactIndicesKernel(
+    const int32_t* __restrict__ sel,
+    const int32_t* __restrict__ offsets,
+    int32_t n,
+    int32_t* __restrict__ out) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n && sel[i] != 0) {
+    out[offsets[i]] = i;
+  }
+}
+
+__global__ void iotaKernel(int32_t* __restrict__ out, int32_t n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    out[i] = i;
+  }
+}
+
 // total = (n == 0) ? 0 : offsets[n-1] + counts[n-1]
 __global__ void computeTotalKernel(
     const int32_t* __restrict__ counts,
@@ -432,6 +563,99 @@ void rowTableProbeFill(
       d_offsets,
       d_leftIdx,
       d_rightIdx);
+}
+
+void rowTableProbeExists(
+    const RowNativeHashTable& t,
+    const GpuFixedRowStore& probe,
+    const RowKeyLayout& probeKeys,
+    int32_t numProbeRows,
+    int32_t emitOnMatch,
+    int32_t* d_flags,
+    cudaStream_t stream) {
+  if (numProbeRows == 0) {
+    return;
+  }
+  const int block = 256;
+  const int grid = (numProbeRows + block - 1) / block;
+  probeExistsKernel<<<grid, block, 0, stream>>>(
+      t,
+      probe.row_buffer,
+      probe.row_width,
+      probeKeys,
+      numProbeRows,
+      emitOnMatch,
+      d_flags);
+}
+
+void rowTableProbeMark(
+    const RowNativeHashTable& t,
+    const GpuFixedRowStore& probe,
+    const RowKeyLayout& probeKeys,
+    int32_t numProbeRows,
+    uint8_t* d_buildMatched,
+    cudaStream_t stream) {
+  if (numProbeRows == 0) {
+    return;
+  }
+  const int block = 256;
+  const int grid = (numProbeRows + block - 1) / block;
+  probeMarkKernel<<<grid, block, 0, stream>>>(
+      t,
+      probe.row_buffer,
+      probe.row_width,
+      probeKeys,
+      numProbeRows,
+      d_buildMatched);
+}
+
+void rowTableMarkRows(
+    const int32_t* d_rows,
+    int32_t n,
+    uint8_t* d_flags,
+    cudaStream_t stream) {
+  if (n == 0) {
+    return;
+  }
+  const int block = 256;
+  markRowsKernel<<<(n + block - 1) / block, block, 0, stream>>>(
+      d_rows, n, d_flags);
+}
+
+void rowTableSelectFlags(
+    const uint8_t* d_flags,
+    int32_t n,
+    int32_t want,
+    int32_t* d_sel,
+    cudaStream_t stream) {
+  if (n == 0) {
+    return;
+  }
+  const int block = 256;
+  selectFlagsKernel<<<(n + block - 1) / block, block, 0, stream>>>(
+      d_flags, n, want, d_sel);
+}
+
+void rowTableCompactIndices(
+    const int32_t* d_sel,
+    const int32_t* d_offsets,
+    int32_t n,
+    int32_t* d_out,
+    cudaStream_t stream) {
+  if (n == 0) {
+    return;
+  }
+  const int block = 256;
+  compactIndicesKernel<<<(n + block - 1) / block, block, 0, stream>>>(
+      d_sel, d_offsets, n, d_out);
+}
+
+void rowTableIota(int32_t* d_out, int32_t n, cudaStream_t stream) {
+  if (n == 0) {
+    return;
+  }
+  const int block = 256;
+  iotaKernel<<<(n + block - 1) / block, block, 0, stream>>>(d_out, n);
 }
 
 } // namespace facebook::velox::cudf_velox

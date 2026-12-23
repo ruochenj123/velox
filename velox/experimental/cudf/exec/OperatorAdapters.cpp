@@ -955,9 +955,8 @@ class RowHashJoinBuildAdapter : public OperatorAdapter {
     auto joinPlanNode =
         std::dynamic_pointer_cast<const core::HashJoinNode>(planNode);
     if (!joinPlanNode) return false;
-    // Row-wise only supports inner join, no filter
-    return joinPlanNode->joinType() == core::JoinType::kInner &&
-           !joinPlanNode->filter();
+    // Join types the row path implements (no filter); see rowJoinSupported.
+    return rowJoinSupported(*joinPlanNode);
   }
 
   bool acceptsGpuInput() const override { return true; }
@@ -994,8 +993,7 @@ class RowHashJoinProbeAdapter : public OperatorAdapter {
     auto joinPlanNode =
         std::dynamic_pointer_cast<const core::HashJoinNode>(planNode);
     if (!joinPlanNode) return false;
-    return joinPlanNode->joinType() == core::JoinType::kInner &&
-           !joinPlanNode->filter();
+    return rowJoinSupported(*joinPlanNode);
   }
 
   bool acceptsGpuInput() const override { return true; }

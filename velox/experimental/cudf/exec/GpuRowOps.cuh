@@ -105,6 +105,17 @@ void sidecarToMask(
     uint32_t* d_mask_words,
     cudaStream_t stream);
 
+/// OR the null_stride-byte pattern at d_pattern into every row's sidecar
+/// bytes (marks a fixed set of fields NULL in all rows).
+void orNullPattern(
+    uint8_t* d_null_bytes,
+    int32_t num_rows,
+    int32_t null_stride,
+    const uint8_t* d_pattern,
+    cudaStream_t stream);
+
+/// Either map may be null: that side then contributes no fields (its
+/// mapping count is ignored).
 void selectiveGatherAndConcat(
     const GpuFixedRowStore& probeStore,
     const int32_t* d_probe_map,
